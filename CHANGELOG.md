@@ -1,6 +1,14 @@
 # Tsukuyomi OS Changelog
 
-## 2026-11-24 — Audit & Hardening Release (pkgrel 38)
+## 2026-11-24 — v1.0.0 Candidate / Desktop & Compatibility Polish (pkgrel 42)
+- **WinBridge & DroidBridge Runtime (pkgrel 41–42):**
+  - Launched Windows installers from drive C inside Bubblewrap (`bwrap`), detected NSIS archive headers, and selected native PowerShell during setup so legacy installers fall back cleanly when Wine only exposes stubs.
+  - Cancelled prefix initialization cleanly terminates running Wine processes; new and existing prefixes initialize standard Windows ClearType contrast on launch; launchers map local `file://` URIs onto a read-only drive.
+  - Both Quickshell compatibility wizards (`WinInstaller` / `DroidInstaller`) stream backend operation stages over stderr; DroidBridge accepts local file URIs, waits up to 120s for boot, reports install/export stages, and inhibits auto-sleep while installing or running active windows.
+  - Added `99-tsukuyomi-hyprland-reload.hook` pacman hook to reload active Tsukuyomi Hyprland user sessions after desktop package upgrades.
+  - Expanded compatibility unit test suite to 38 passing tests.
+
+## 2026-11-24 — Audit & Hardening Release (pkgrel 38–39)
 - **Arch Linux / Boot / Installer:**
   - Enforced GPG signature verification on `[cachyos]` and enabled `CheckSpace` in target `pacman.conf`.
   - Masked `cachyos-hooks` branding hooks (`cachyos-branding.hook`, `os-release.hook`, `lsb-release.hook`) and added `zz-tsukuyomi-branding.hook` so updates preserve `/etc/os-release` and `/etc/lsb-release`.
@@ -14,7 +22,7 @@
   - Hardened `compat-store-setup` and `ryomanager` (pkgrel 3: WebKitGTK DMABUF/GPU policy safety for NVIDIA & `llvmpipe`, IPv4/IPv6, `zram` filter, LUKS/Btrfs mount mapping, NVIDIA RTD3 guard, Papirus icons, `xdg-open` zombie reaping, `iw` added to `base.packages`).
 - **Windows & Android Compatibility (WinBridge + DroidBridge):**
   - Fixed Wayland HiDPI double-scaling (`LogPixels = 96` under `winewayland.drv`), added `force-stop` prefix recovery, Squirrel `Update.exe --processStart` + Public Desktop shortcut detection, broad Electron `--disable-gpu` on software renderers, sandboxed window refocus, and Bubblewrap hardening (`--cap-drop ALL`, `--unshare-uts`, `--unshare-cgroup-try`, cursor/PRIME env forwarding, `d3d8`).
-  - Defaulted DroidBridge to `standard` Phone viewport on both Mesa and SwiftShader with `ro.sf.lcd_density` and monitor `reserved`/`transform` awareness, fixed `droid-system-init` `cmd_addon` `viewport` crash, disabled Waydroid container boot autostart, added 10-minute auto-idle RAM sleep + `OOMScoreAdjust=500`, atomic `/etc/fstab` & ACL revocation, and stale-session auto-recovery (33/33 unit tests passing).
+  - Defaulted DroidBridge to `standard` Phone viewport on both Mesa and SwiftShader with `ro.sf.lcd_density` and monitor `reserved`/`transform` awareness, fixed `droid-system-init` `cmd_addon` `viewport` crash, disabled Waydroid container boot autostart, added 10-minute auto-idle RAM sleep + `OOMScoreAdjust=500`, atomic `/etc/fstab` & ACL revocation, and stale-session auto-recovery.
 
 ## 2026-11-22 — Offline Windows & Android Compatibility + Dynamic Notch
 - Added offline WinBridge (`wine-staging`, `dxvk-mingw-git`, `vkd3d-proton-mingw-git`, `umu-launcher`, `bubblewrap`) and DroidBridge (`waydroid`, `waydroid-image`, `gamescope`, pre-seeded `F-Droid` & `Aurora Store` APKs).

@@ -1,18 +1,73 @@
-# Tsukuyomi OS ISO
+# 月読 · Tsukuyomi OS
 
-ISO builder, boot stack (`Limine` UKI + `Plymouth` + `SDDM` Wayland kiosk + `tsukuyomi-lock`), Bubble Tea v2 TUI installer, and offline compatibility runtime (`WinBridge` + `DroidBridge`) for **Tsukuyomi OS** (CachyOS + Hyprland + Ryoku).
+A custom Linux distribution built on **CachyOS (Arch Linux) + Hyprland + Ryoku**, featuring a **Limine (UKI + Snapper)** boot stack, **Plymouth** splash, **SDDM Wayland** kiosk greeter, **Bubble Tea v2** TUI installer, **Dynamic Notch**, and offline out-of-the-box **Windows (`WinBridge`)** and **Android (`DroidBridge`)** application compatibility.
 
-## Build Prerequisites
+- **Desktop Shell & Patches Repository:** [alifconstantine/tsukuyomi-shell](https://github.com/alifconstantine/tsukuyomi-shell)
+- **Releases & ISO Downloads:** [GitHub Releases](https://github.com/alifconstantine/tsukuyomi/releases)
 
-Build from the full `tsukuyomi-os` workspace alongside the sibling `tsukuyomi-shell/` and `scripts/` directories on an Arch/CachyOS host with:
+---
 
-- `archiso`, `base-devel`, `fakeroot`, `git`, `go`, `jq`, `curl`, `libarchive` (`bsdtar`), and the Arch + CachyOS keyrings
-- `nodejs`, `npm`, `pkgconf`, `gtk3`, and `webkit2gtk-4.1` (for building **Tsukuyomi Monitor** / `ryomanager`)
-- `qemu-desktop` and `edk2-ovmf` (optional, for `./testiso.sh` UEFI VM testing)
+## Highlights
+
+- **Modern UEFI Boot Stack:** `Limine` Unified Kernel Images (UKI) with bootable **Snapper Btrfs** snapshots (`btrfs-overlayfs`), `Plymouth` (`tsukuyomi` hybrid splash), `SDDM` Wayland `weston` kiosk greeter (`clockwork/orbital` theme), and `tsukuyomi-lock` (`WlSessionLock` + PAM).
+- **Interactive TUI Installer:** Go **Bubble Tea v2** installer (`cage` + `foot` live session) with guided GPT partitioning (`2 GiB ESP` + Btrfs subvolumes `@`, `@home`, `@swap`), optional **LUKS2** full-disk encryption, browser picker, and **Flatpak + Flathub** integration.
+- **Tsukuyomi Desktop:** Neutral Dark/Light **Hyprland + Ryoku** environment with 3-pill **QS Bar Islands**, 13-tab **Dynamic Notch**, **Tsukuyomi Hub**, **Tsukuyomi Store**, **Tsukuyomi Wallpapers** (`ryogami`), **Tsukuyomi Monitor** (`ryomanager`), and automatic `TSUKUYOMI_SOFTWARE_RENDERER=1` fallback for VMs.
+- **Offline Windows & Android Compatibility:**
+  - **WinBridge (`.exe` / `.msi` / `.lnk`):** Offline `wine-staging` + `ntsync` + `dxvk-mingw-git` + `vkd3d-proton-mingw-git` + `umu-launcher`, isolated per-app prefixes, **Bubblewrap (`bwrap`)** sandboxing, native GUI `WinInstaller`, and prefix `Force Stop`.
+  - **DroidBridge (`.apk` / `.xapk` / `.apkm`):** Offline **Waydroid** (LineageOS 20) with pre-seeded SHA-256 verified **F-Droid** & **Aurora Store**, Phone viewport presets (`Compact`/`Standard`/`Wide`, `Super+Alt+R`), **Gamescope** 16:9 Game Mode, 10-minute auto-idle RAM sleep, and native GUI `DroidInstaller`.
+
+---
+
+## System Requirements
+
+### Target Machine (Installation & Daily Use)
+
+| Component | Minimum | Recommended | Notes |
+| :--- | :--- | :--- | :--- |
+| **CPU Architecture** | x86-64 (64-bit), 2 cores | x86-64-v3 (Intel Haswell 2013+ / AMD Excavator 2015+), 4+ cores | CachyOS `cachyos-v3` optimizations target x86-64-v3; standard x86-64 CPUs remain supported. |
+| **Firmware** | **64-bit UEFI** (required) | 64-bit UEFI with **Secure Boot: Disabled** | Limine UKI + `efibootmgr` requires UEFI firmware. Legacy BIOS installations are blocked by pre-flight checks. |
+| **Memory (RAM)** | 4 GiB | 8 GiB – 16 GiB+ | 4 GiB is sufficient for the live installer and basic desktop; 8 GiB+ is recommended when running WinBridge or DroidBridge (Waydroid). |
+| **Storage** | 32 GiB free disk | 64 GiB+ SSD / NVMe | Guided partitioning creates a `2 GiB` FAT32 ESP + Btrfs root + default `4 GiB` swapfile. Extra space is recommended for Btrfs snapshots and Windows/Android apps. |
+| **Graphics (GPU)** | OpenGL / Vulkan GPU or VM (`virtio-vga-gl` / `llvmpipe`) | AMD Radeon, Intel Graphics, or NVIDIA Turing+ (GTX 16xx / RTX 20xx+) | NVIDIA uses `linux-cachyos-nvidia-open` (Turing / RTX 20-series and newer). Software-rendered VMs automatically enable the lightweight `TSUKUYOMI_SOFTWARE_RENDERER=1` profile. |
+| **Installation Media** | USB Flash Drive ≥ 8 GB | USB 3.0 ≥ 8 GB | The full offline ISO is ~5.7 GiB. Flash using Ventoy, `dd`, Rufus (DD mode), or BalenaEtcher. |
+| **Network** | Not required (Offline ISO) | Ethernet or Wi-Fi post-install | Full offline ISO installs without internet. Internet is required post-install for system updates, Flatpak/Flathub, Store add-ons, and online Notch widgets. |
+
+### Build Host (Building the ISO from Source)
+
+| Component | Requirement |
+| :--- | :--- |
+| **Host OS** | Arch Linux or CachyOS (`x86_64`) |
+| **Memory (RAM)** | ≥ 8 GiB (≥ 24 GiB if using `-r` RAM build mode) |
+| **Free Disk Space** | ≥ 35–40 GiB (for `build/` workdir, offline repo, source cache, and output ISO) |
+| **Packages** | `archiso`, `base-devel`, `fakeroot`, `git`, `go`, `jq`, `curl`, `libarchive` (`bsdtar`), `nodejs`, `npm`, `pkgconf`, `gtk3`, `webkit2gtk-4.1`, Arch & CachyOS keyrings; optional `qemu-desktop` + `edk2-ovmf` for `./testiso.sh` |
+
+---
+
+## Download & Installation
+
+1. Download the latest release assets from [GitHub Releases](https://github.com/alifconstantine/tsukuyomi/releases).
+2. If the full offline ISO is distributed as split parts (`.iso.part.aa`, `.iso.part.ab`, `.iso.part.ac`), reassemble it before flashing:
+   - **Linux / macOS:**
+     ```bash
+     cat tsukuyomi-*.iso.part.* > tsukuyomi-os.iso
+     ```
+   - **Windows (Command Prompt):**
+     ```cmd
+     copy /b tsukuyomi-*.iso.part.aa + tsukuyomi-*.iso.part.ab + tsukuyomi-*.iso.part.ac tsukuyomi-os.iso
+     ```
+3. Verify the checksum:
+   ```bash
+   sha256sum -c *.sha256
+   ```
+4. Write the `.iso` to an 8 GB+ USB drive (e.g., Ventoy, Rufus in DD mode, BalenaEtcher, or `dd`), disable **Secure Boot**, boot in **UEFI mode**, and follow the on-screen **Tsukuyomi TUI Installer**.
+
+---
+
+## Build from Source
+
+Build from the full `tsukuyomi-os` workspace alongside the sibling `tsukuyomi-shell/` and `scripts/` directories on an Arch/CachyOS host.
 
 Place the pinned upstream Ryoku archives listed in [packages/ryoku-input.sha256](packages/ryoku-input.sha256) (including `ryoku-cursors`) in `/var/cache/pacman/pkg` or set `TSUKUYOMI_RYOKU_CACHE` to their directory.
-
-## Build the ISO
 
 ### Offline ISO (recommended)
 
@@ -36,13 +91,15 @@ Bundles the Tsukuyomi desktop repository and fetches base system packages from m
 
 Output ISO and `.sha256` checksum are written to `out/tsukuyomi/`.
 
+---
+
 ## Test in QEMU (UEFI)
 
 ```bash
 ./testiso.sh
 ```
 
-Boots the latest built ISO in UEFI QEMU (`edk2-ovmf`) with a disposable virtual disk. Override defaults with `TSUKUYOMI_VM_ISO`, `TSUKUYOMI_VM_RAM`, or `TSUKUYOMI_VM_DISK`.
+Boots the latest built ISO in UEFI QEMU (`edk2-ovmf`) with a disposable `32G` virtual disk (`4096 MiB` RAM, `4` vCPUs). Override defaults with `TSUKUYOMI_VM_ISO`, `TSUKUYOMI_VM_RAM`, `TSUKUYOMI_VM_CPUS`, or `TSUKUYOMI_VM_DISK`.
 
 ## Verification
 
@@ -50,3 +107,7 @@ Boots the latest built ISO in UEFI QEMU (`edk2-ovmf`) with a disposable virtual 
 cd installer/tui && go test -v ./...
 python3 -m unittest discover -s system/compat/tests -v
 ```
+
+## License
+
+Licensed under [GNU General Public License v3.0](LICENSE).
