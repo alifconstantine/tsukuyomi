@@ -5,8 +5,21 @@ A custom Linux distribution built on **CachyOS (Arch Linux) + Hyprland + Ryoku**
 ![Tsukuyomi OS Desktop Preview](docs/screenshots/desktop-preview.jpg)
 
 - **Desktop Shell & Patches Repository:** [alifconstantine/tsukuyomi-shell](https://github.com/alifconstantine/tsukuyomi-shell)
-- **Source Releases & Checksums:** [GitHub Releases](https://github.com/alifconstantine/tsukuyomi/releases)
+- **Official Landing Page Repository:** [alifconstantine/tsukuyomi-web](https://github.com/alifconstantine/tsukuyomi-web)
+- **Source Releases & Release Notes:** [GitHub Releases](https://github.com/alifconstantine/tsukuyomi/releases) · [RELEASE_NOTES.md](RELEASE_NOTES.md)
 - **Offline ISO Downloads (~5.7 GiB):** [SourceForge (`tsukuyomi-os`)](https://sourceforge.net/projects/tsukuyomi-os/files/latest/download)
+
+---
+
+## Showcase
+
+| Dynamic Notch & QS Bar | Tsukuyomi Store & Subshells |
+| :---: | :---: |
+| ![Dynamic Notch](docs/screenshots/desktop-notch.webp) | ![Tsukuyomi Store](docs/screenshots/store-subshells.webp) |
+| **Tsukuyomi Wallpapers (`ryogami`)** | **Kitty + `tsukuyomi-fetch`** |
+| ![Wallpapers](docs/screenshots/wallpapers.webp) | ![Fastfetch](docs/screenshots/fastfetch.webp) |
+| **Bubble Tea v2 TUI Installer** | **SDDM Wayland (`Clockwork Orbital`)** |
+| ![TUI Installer](docs/screenshots/tui-installer.webp) | ![SDDM Orbital](docs/screenshots/sddm-orbital.webp) |
 
 ---
 
