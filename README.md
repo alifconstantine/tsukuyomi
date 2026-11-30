@@ -6,7 +6,7 @@ A custom Linux distribution built on **CachyOS (Arch Linux) + Hyprland + Ryoku**
 
 - **Desktop Shell & Patches Repository:** [alifconstantine/tsukuyomi-shell](https://github.com/alifconstantine/tsukuyomi-shell)
 - **Source Releases & Checksums:** [GitHub Releases](https://github.com/alifconstantine/tsukuyomi/releases)
-- **Offline ISO Downloads (~5.7 GiB):** Hosted on **SourceForge** (link listed in each GitHub Release)
+- **Offline ISO Downloads (~5.7 GiB):** [SourceForge (`tsukuyomi-os`)](https://sourceforge.net/projects/tsukuyomi-os/files/latest/download)
 
 ---
 
@@ -48,7 +48,7 @@ A custom Linux distribution built on **CachyOS (Arch Linux) + Hyprland + Ryoku**
 
 ## Download & Installation
 
-1. Open the latest release on [GitHub Releases](https://github.com/alifconstantine/tsukuyomi/releases) to get the official **SourceForge** download link for the full offline `.iso` (~5.7 GiB) along with its `.sha256` checksum and package manifest.
+1. Download the full offline `.iso` (~5.7 GiB) from [SourceForge (`tsukuyomi-os`)](https://sourceforge.net/projects/tsukuyomi-os/files/v1.0.0/tsukuyomi-os-v1.0.0-x86_64.iso/download) and grab the `.sha256` checksum from SourceForge or [GitHub Releases](https://github.com/alifconstantine/tsukuyomi/releases).
 2. Verify the downloaded ISO checksum:
    ```bash
    sha256sum -c tsukuyomi-*.iso.sha256
