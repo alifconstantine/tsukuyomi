@@ -2,8 +2,11 @@
 
 A custom Linux distribution built on **CachyOS (Arch Linux) + Hyprland + Ryoku**, featuring a **Limine (UKI + Snapper)** boot stack, **Plymouth** splash, **SDDM Wayland** kiosk greeter, **Bubble Tea v2** TUI installer, **Dynamic Notch**, and offline out-of-the-box **Windows (`WinBridge`)** and **Android (`DroidBridge`)** application compatibility.
 
+![Tsukuyomi OS Desktop Preview](docs/screenshots/desktop-preview.jpg)
+
 - **Desktop Shell & Patches Repository:** [alifconstantine/tsukuyomi-shell](https://github.com/alifconstantine/tsukuyomi-shell)
-- **Releases & ISO Downloads:** [GitHub Releases](https://github.com/alifconstantine/tsukuyomi/releases)
+- **Source Releases & Checksums:** [GitHub Releases](https://github.com/alifconstantine/tsukuyomi/releases)
+- **Offline ISO Downloads (~5.7 GiB):** Hosted on **SourceForge** (link listed in each GitHub Release)
 
 ---
 
@@ -45,21 +48,13 @@ A custom Linux distribution built on **CachyOS (Arch Linux) + Hyprland + Ryoku**
 
 ## Download & Installation
 
-1. Download the latest release assets from [GitHub Releases](https://github.com/alifconstantine/tsukuyomi/releases).
-2. If the full offline ISO is distributed as split parts (`.iso.part.aa`, `.iso.part.ab`, `.iso.part.ac`), reassemble it before flashing:
-   - **Linux / macOS:**
-     ```bash
-     cat tsukuyomi-*.iso.part.* > tsukuyomi-os.iso
-     ```
-   - **Windows (Command Prompt):**
-     ```cmd
-     copy /b tsukuyomi-*.iso.part.aa + tsukuyomi-*.iso.part.ab + tsukuyomi-*.iso.part.ac tsukuyomi-os.iso
-     ```
-3. Verify the checksum:
+1. Open the latest release on [GitHub Releases](https://github.com/alifconstantine/tsukuyomi/releases) to get the official **SourceForge** download link for the full offline `.iso` (~5.7 GiB) along with its `.sha256` checksum and package manifest.
+2. Verify the downloaded ISO checksum:
    ```bash
-   sha256sum -c *.sha256
+   sha256sum -c tsukuyomi-*.iso.sha256
    ```
-4. Write the `.iso` to an 8 GB+ USB drive (e.g., Ventoy, Rufus in DD mode, BalenaEtcher, or `dd`), disable **Secure Boot**, boot in **UEFI mode**, and follow the on-screen **Tsukuyomi TUI Installer**.
+3. Write the `.iso` to an 8 GB+ USB drive (using Ventoy, Rufus in DD mode, BalenaEtcher, or `dd`).
+4. Disable **Secure Boot** in firmware settings, boot in **UEFI mode**, and follow the on-screen **Tsukuyomi TUI Installer**.
 
 ---
 
