@@ -36,6 +36,8 @@ ShellRoot {
         for (const key in themeConfig)
             merged[key] = themeConfig[key]
         merged.clock24h = TimeFormat.is24h ? "true" : "false"
+        if (Quickshell.env("TSUKUYOMI_SOFTWARE_RENDERER") === "1" || Quickshell.env("TSUKUYOMI_VM") === "1")
+            merged.reducedEffects = "true"
         return merged
     }
     readonly property var userModel: sddmShim.userModel
@@ -90,6 +92,8 @@ ShellRoot {
         sddmShim.resetAuth()
         if (showFailure)
             sddmShim.sddm.loginFailed()
+        else
+            sddmShim.sddm.unlockCancelled()
         proofPublished = false
         relockPending = lockSecure
         requestProof(lockSecure ? "publish" : "clear")

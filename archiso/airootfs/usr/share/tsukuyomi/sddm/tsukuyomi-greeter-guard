@@ -34,6 +34,22 @@ dbus_monitor=${TSUKUYOMI_GREETER_GUARD_DBUS_MONITOR:-dbus-monitor}
 
 log() { logger -t tsukuyomi-greeter-guard -p "daemon.$1" -- "$2" 2>/dev/null || echo "tsukuyomi-greeter-guard: $2" >&2; }
 
+# Verify the matched /proc/<pid> belongs to UID 0 so unprivileged processes
+# cannot spoof comm=sddm-helper to suppress greeter recovery.
+proc_is_root() {
+  local dir=$1 line
+  while IFS= read -r line; do
+    case "$line" in
+      Uid:*)
+        set -- $line
+        [ "${2:-}" = 0 ] && return 0
+        return 1
+        ;;
+    esac
+  done 2>/dev/null <"$dir/status"
+  return 1
+}
+
 # Match the kernel's comm value itself; a process may vanish between the glob
 # and the builtin read, so each failed read is silent and clears the name.
 daemon_running() {
@@ -41,7 +57,7 @@ daemon_running() {
   for dir in "$proc"/[0-9]*; do
     name=
     IFS= read -r name 2>/dev/null <"$dir/comm" || true
-    [ "$name" = sddm ] && return 0
+    [ "$name" = sddm ] && proc_is_root "$dir" && return 0
   done
   return 1
 }
@@ -52,7 +68,7 @@ helper_running() {
   for dir in "$proc"/[0-9]*; do
     name=
     IFS= read -r name 2>/dev/null <"$dir/comm" || true
-    [ "$name" = sddm-helper ] && return 0
+    [ "$name" = sddm-helper ] && proc_is_root "$dir" && return 0
   done
   return 1
 }

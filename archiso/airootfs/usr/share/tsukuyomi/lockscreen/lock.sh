@@ -29,7 +29,13 @@ resolve_session_id() {
     printf '%s\n' "$sid"
 }
 
-runtime_dir="${XDG_RUNTIME_DIR:-/tmp}"
+uid=$(id -u)
+runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$uid}"
+if [[ -z $runtime_dir || ! -d $runtime_dir || -L $runtime_dir || ! -O $runtime_dir ]]; then
+    echo "tsukuyomi-lock: secure user-owned XDG_RUNTIME_DIR is required" >&2
+    exit 1
+fi
+export XDG_RUNTIME_DIR="$runtime_dir"
 session_id="$(resolve_session_id)"
 if [[ ! $session_id =~ ^[A-Za-z0-9_.-]+$ ]]; then
     echo "tsukuyomi-lock: could not resolve XDG_SESSION_ID" >&2
@@ -37,7 +43,7 @@ if [[ ! $session_id =~ ^[A-Za-z0-9_.-]+$ ]]; then
 fi
 export XDG_SESSION_ID="$session_id"
 
-guard_file="$runtime_dir/tsukuyomi-lock-${UID:-$(id -u)}.$session_id.lock"
+guard_file="$runtime_dir/tsukuyomi-lock-$uid.$session_id.lock"
 if ! exec 9>"$guard_file"; then
     echo "tsukuyomi-lock: cannot open launch guard $guard_file" >&2
     exit 1
@@ -94,13 +100,19 @@ else
     exit 1
 fi
 
-selected_theme=${1:-}
-if [[ -z $selected_theme && -r $lock_theme_pref ]]; then
+dev_theme=""
+selected_theme=""
+if [[ ${1:-} == "--dev-theme" && -n ${2:-} ]]; then
+    dev_theme=$2
+else
+    selected_theme=${1:-}
+fi
+if [[ -z $selected_theme && -z $dev_theme && -r $lock_theme_pref ]]; then
     IFS= read -r selected_theme < "$lock_theme_pref" || true
 fi
 export QS_THEME="$stock_lock_theme" QS_THEME_PATH="$TSUKUYOMI_STOCK_LOCK_PATH"
-if [[ -n ${1:-} && -f "$1/Main.qml" ]]; then
-    export QS_THEME_PATH="$1"
+if [[ -n $dev_theme && -f "$dev_theme/Main.qml" ]]; then
+    export QS_THEME_PATH="$dev_theme"
 elif [[ -n $selected_theme && $selected_theme != "$stock_lock_theme" ]] &&
         selected_path=$(installed_lock_theme_path "$selected_theme" 2>/dev/null); then
     export QS_THEME="$selected_theme" QS_THEME_PATH="$selected_path"
@@ -122,10 +134,14 @@ while :; do
         rc=$?
     fi
     lifetime_ns=$(( $(date +%s%N) - attempt_started ))
+    was_unlocked=0
+    if (( rc == 0 )) && "$proof_helper" unlocked "$proof_token" "$session_id" >/dev/null 2>&1; then
+        was_unlocked=1
+    fi
     "$proof_helper" retire "$proof_token" "$session_id" >/dev/null 2>&1 || true
     proof_token=""
     session_alive || exit 0
-    (( rc == 0 )) && exit 0
+    (( was_unlocked == 1 )) && exit 0
 
     if [[ $QS_THEME_PATH != "$TSUKUYOMI_STOCK_LOCK_PATH" ]]; then
         echo "tsukuyomi-lock: falling back after a theme failure" >&2

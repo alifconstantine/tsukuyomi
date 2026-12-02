@@ -47,6 +47,27 @@ source "$LIB_DIR/bootloader.sh"
 : "${TSUKUYOMI_SHARE:=/usr/share/tsukuyomi}"
 : "${TSUKUYOMI_DRYRUN:=}"
 
+# Read sensitive credentials from a dedicated uninherited pipe FD when launched
+# by tsukuyomi-tui, and unexport them so child processes (pacstrap, hooks, chroot)
+# never see secrets in /proc/<pid>/environ.
+load_install_secrets() {
+  local fd="${TSUKUYOMI_SECRETS_FD:-}" line key val
+  if [[ -n $fd ]]; then
+    [[ $fd =~ ^[0-9]+$ && $fd -ge 3 ]] || die "invalid TSUKUYOMI_SECRETS_FD: %s" "$fd"
+    while IFS= read -r -u "$fd" line; do
+      key=${line%%=*}
+      val=${line#*=}
+      case "$key" in
+        TSUKUYOMI_PASSWORD_HASH) TSUKUYOMI_PASSWORD_HASH=$val ;;
+        TSUKUYOMI_LUKS_PASSPHRASE) TSUKUYOMI_LUKS_PASSPHRASE=$val ;;
+      esac
+    done
+    eval "exec ${fd}<&-"
+    unset TSUKUYOMI_SECRETS_FD
+  fi
+  export -n TSUKUYOMI_PASSWORD_HASH TSUKUYOMI_LUKS_PASSPHRASE 2>/dev/null || true
+}
+
 install_active=0
 cleanup() {
   local status=$1
@@ -62,6 +83,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 main() {
+  load_install_secrets
   step preflight
   tsukuyomi_preflight
   tsukuyomi_packages_prepare
@@ -73,6 +95,7 @@ main() {
 
   step luks
   tsukuyomi_luks_setup
+  TSUKUYOMI_LUKS_PASSPHRASE=""
 
   step filesystems
   tsukuyomi_filesystems
@@ -83,6 +106,7 @@ main() {
 
   step configure
   tsukuyomi_configure
+  TSUKUYOMI_PASSWORD_HASH=""
 
   step desktop
   tsukuyomi_deploy_desktop

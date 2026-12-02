@@ -8,13 +8,22 @@
 # keeps a password prompt ready so typed input never waits out a scan.
 #
 # MODULE STACK:
-#   auth  required    pam_unix.so nullok  <- typed password (empty allowed
-#                                            only if the account has none)
-#   account required  pam_unix.so         <- account validation
-#   password required pam_deny.so         <- no password changes
-#   session required  pam_unix.so         <- session setup
+#   auth  required    pam_faillock.so preauth
+#   auth  [success=1 default=bad] pam_unix.so  <- typed password (no nullok)
+#   auth  [default=die] pam_faillock.so authfail
+#   auth  optional    pam_permit.so
+#   auth  required    pam_faillock.so authsucc
+#   account required  pam_faillock.so
+#   account required  pam_unix.so
+#   password required pam_deny.so
+#   session required  pam_unix.so
 
-auth        required    pam_unix.so nullok
+auth        required    pam_faillock.so preauth
+auth        [success=1 default=bad] pam_unix.so
+auth        [default=die] pam_faillock.so authfail
+auth        optional    pam_permit.so
+auth        required    pam_faillock.so authsucc
+account     required    pam_faillock.so
 account     required    pam_unix.so
 password    required    pam_deny.so
 session     required    pam_unix.so

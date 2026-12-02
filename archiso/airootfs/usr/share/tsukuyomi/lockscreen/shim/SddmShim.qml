@@ -287,6 +287,7 @@ Item {
         property string hostName: shim.hostName
         signal loginFailed()
         signal loginSucceeded()
+        signal unlockCancelled()
         // lock_shell emits this once the secure surface is shown
         signal surfaceRevealed()
 
@@ -330,8 +331,9 @@ Item {
             shim.startPw();
         }
 
-        function reboot() { Quickshell.execDetached(["systemctl", "reboot"]); }
-        function powerOff() { Quickshell.execDetached(["systemctl", "poweroff"]); }
+        // Disallow unauthenticated poweroff/reboot while an active session is locked.
+        function reboot() {}
+        function powerOff() {}
         function suspend() { Quickshell.execDetached(["systemctl", "suspend"]); }
     }
 

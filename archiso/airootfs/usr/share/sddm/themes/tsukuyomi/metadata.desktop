@@ -1,8 +1,0 @@
-[SddmGreeterTheme]
-Name=Tsukuyomi
-Description=Tsukuyomi OS clockwork orbital greeter (adapted from Ryoku qylock).
-Author=Tsukuyomi OS / Darkkal44 / Ryoku contributors
-Type=sddm-theme
-MainScript=Main.qml
-ConfigFile=theme.conf
-QtVersion=6

@@ -310,11 +310,15 @@ start_weston() {
 # plain weston (preferred mode); the login screen must always start. Hand it a
 # [core]+[shell] config too so the pointer has a theme even when no modes parse.
 weston_plain() {
-  local pini
+  local pini status
   if pini="$(mktemp --tmpdir tsukuyomi-greeter.XXXXXX.ini 2>/dev/null)" &&
     { printf '[core]\nidle-time=0\n\n'; shell_ini; libinput_ini; keyboard_ini; } >"$pini"; then
     start_weston --shell=kiosk "${weston_args[@]}" --config="$pini" "$@"
+    status=$?
+    rm -f "$pini"
+    return "$status"
   else
+    [ -n "${pini:-}" ] && rm -f "$pini"
     start_weston --shell=kiosk "${weston_args[@]}" "$@"
   fi
 }
@@ -430,10 +434,15 @@ compose_and_start() {
   fi
   gen_ini > "$ini"
   if [ ! -s "$ini" ]; then
+    rm -f "$ini"
     weston_plain "$@"
     return
   fi
+  local status
   start_weston --shell=kiosk "${weston_args[@]}" --config="$ini" "$@"
+  status=$?
+  rm -f "$ini"
+  return "$status"
 }
 
 # Each failure is reported once to the system log (journal or socklog), where a

@@ -40,7 +40,8 @@ Rectangle {
 
     // Theme Config
     readonly property string themeMode: config.themeMode || "dark"
-    readonly property bool enableWindup: config.enableWindup !== "false" && config.enableWindup !== false
+    readonly property bool reducedEffects: config.reducedEffects === "true" || config.reducedEffects === true
+    readonly property bool enableWindup: !root.reducedEffects && config.enableWindup !== "false" && config.enableWindup !== false
     readonly property bool isLight: themeMode === "light"
 
     readonly property color bgColor: isLight ? "#ffffff" : "#000000"
@@ -147,8 +148,10 @@ Rectangle {
         NumberAnimation { target: root; property: "boomOpacity"; to: 1.0; duration: 130; easing.type: Easing.InQuad }
     }
 
-    readonly property real smoothSecAngle: secondRing.rotation - windupOffset * 10.0
-    readonly property real smoothMinAngle: minuteRing.rotation - windupOffset * 5.0
+    // Discrete 1 Hz angles avoid re-evaluating 120 tick/label delegates at 60 FPS while
+    // keeping smooth GPU ring rotation when reducedEffects is false.
+    readonly property real smoothSecAngle: -(root.curS * 6.0)
+    readonly property real smoothMinAngle: -(root.curM * 6.0)
 
     // Font Loading
     FolderListModel { id: fontFolder; folder: Qt.resolvedUrl("font"); nameFilters: ["*.ttf", "*.otf"] }
@@ -228,6 +231,7 @@ Rectangle {
                 height: width
                 rotation: root.minRingTarget
                 Behavior on rotation {
+                    enabled: !root.reducedEffects
                     RotationAnimation { duration: 1000; direction: RotationAnimation.Shortest; easing.type: Easing.Linear }
                 }
 
@@ -277,6 +281,7 @@ Rectangle {
                 height: width
                 rotation: root.secRingTarget
                 Behavior on rotation {
+                    enabled: !root.reducedEffects
                     RotationAnimation { duration: 1000; direction: RotationAnimation.Shortest; easing.type: Easing.Linear }
                 }
 
@@ -338,8 +343,9 @@ Rectangle {
         id: hudContainer; anchors.fill: parent; opacity: root.uiOpacity * (root.boomOpacity > 0 ? 0 : 1)
         Row {
             anchors.right: parent.right; anchors.rightMargin: root.marginR; anchors.top: parent.top; anchors.topMargin: 50 * s; spacing: 25 * s
-            CwAction { visible: !root.isQuickshell; label: (sessionHelper.currentItem ? sessionHelper.currentItem.sName : I18n.tr("Session")); onClicked: { if (typeof sessionModel !== "undefined") root.sessionIndex = (root.sessionIndex + 1) % sessionModel.rowCount() } }
-            Rectangle { visible: !root.isQuickshell; width: 1 * s; height: 10 * s; color: root.pillBorder; anchors.verticalCenter: parent.verticalCenter }
+            visible: !root.isSessionLock
+            CwAction { visible: !root.isQuickshell && !root.isSessionLock; label: (sessionHelper.currentItem ? sessionHelper.currentItem.sName : I18n.tr("Session")); onClicked: { if (typeof sessionModel !== "undefined") root.sessionIndex = (root.sessionIndex + 1) % sessionModel.rowCount() } }
+            Rectangle { visible: !root.isQuickshell && !root.isSessionLock; width: 1 * s; height: 10 * s; color: root.pillBorder; anchors.verticalCenter: parent.verticalCenter }
             CwAction { label: I18n.tr("Reboot"); onClicked: { if (typeof sddm !== "undefined") sddm.reboot() } }
             Rectangle { width: 1 * s; height: 10 * s; color: root.pillBorder; anchors.verticalCenter: parent.verticalCenter }
             CwAction { label: I18n.tr("Shutdown"); onClicked: { if (typeof sddm !== "undefined") sddm.powerOff() } }
@@ -423,10 +429,10 @@ Rectangle {
             Item {
                 width: parent.width; height: 40 * s
                 Text {
-                    id: loginBtn; anchors.right: parent.right; anchors.rightMargin: btnMa.containsMouse ? 25 * s : 0; text: passInput.text.length > 0 ? I18n.tr("UNLOCK") : (root.touchInfo ? I18n.tr("TOUCH KEY") : I18n.tr("TRY TOUCH ONLY")); font.family: outfitFont.name; font.pixelSize: 11 * s; font.letterSpacing: 4 * s; font.weight: Font.Bold; color: btnMa.containsMouse ? root.mainText : root.dimText; opacity: 1.0; Behavior on anchors.rightMargin { NumberAnimation { duration: 250; easing.type: Easing.OutCubic } }
+                    id: loginBtn; anchors.right: parent.right; anchors.rightMargin: (passInput.text.length > 0 && btnMa.containsMouse) ? 25 * s : 0; text: root.touchInfo && passInput.text.length === 0 ? I18n.tr("TOUCH KEY") : I18n.tr("UNLOCK"); font.family: outfitFont.name; font.pixelSize: 11 * s; font.letterSpacing: 4 * s; font.weight: Font.Bold; color: (passInput.text.length > 0 && btnMa.containsMouse) ? root.mainText : root.dimText; opacity: passInput.text.length > 0 ? 1.0 : 0.45; Behavior on anchors.rightMargin { NumberAnimation { duration: 250; easing.type: Easing.OutCubic } }
                 }
-                Text { text: "✦"; anchors.left: loginBtn.right; anchors.leftMargin: 8 * s; anchors.verticalCenter: loginBtn.verticalCenter; color: root.mainText; opacity: btnMa.containsMouse ? 1.0 : 0; font.pixelSize: 10 * s; Behavior on opacity { NumberAnimation { duration: 200 } } }
-                MouseArea { id: btnMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: { startLoginSequence() } }
+                Text { text: "✦"; anchors.left: loginBtn.right; anchors.leftMargin: 8 * s; anchors.verticalCenter: loginBtn.verticalCenter; color: root.mainText; opacity: (passInput.text.length > 0 && btnMa.containsMouse) ? 1.0 : 0; font.pixelSize: 10 * s; Behavior on opacity { NumberAnimation { duration: 200 } } }
+                MouseArea { id: btnMa; anchors.fill: parent; enabled: passInput.text.length > 0; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: { startLoginSequence() } }
             }
             Text { id: errText; width: parent.width; height: 15 * s; verticalAlignment: Text.AlignBottom; horizontalAlignment: Text.AlignRight; text: ""; color: "#ff4444"; font.family: outfitFont.name; font.pixelSize: 10 * s; font.letterSpacing: 2 * s }
         }
@@ -496,6 +502,7 @@ Rectangle {
             }
         }
         function onLoginFailed() { authWatchdog.stop(); clearUnlockFlash(); root.authInfo = ""; errText.text = I18n.tr("ACCESS DENIED"); passInput.text = ""; passInput.forceActiveFocus(); shake.start() }
+        function onUnlockCancelled() { authWatchdog.stop(); clearUnlockFlash(); root.authInfo = ""; errText.text = ""; passInput.text = ""; passInput.forceActiveFocus() }
     }
     SequentialAnimation {
         id: shake
@@ -553,12 +560,20 @@ Rectangle {
     function playLockReveal() {
         revealOut.stop()
         root.uiOpacity = 1
+        if (root.reducedEffects) {
+            root.revealActive = false
+            return
+        }
         root.revealR = 0
         root.revealActive = true
         revealIn.restart()
     }
     function playUnlockReveal() {
         revealIn.stop()
+        if (root.reducedEffects) {
+            root.revealActive = false
+            return
+        }
         root.revealR = root.revealDiag
         root.revealActive = true
         revealOut.restart()

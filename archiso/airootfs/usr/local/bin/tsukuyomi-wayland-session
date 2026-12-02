@@ -97,6 +97,24 @@ needs_software_renderer() {
   return 0
 }
 
+# Virtualized 3D GPUs (virgl, vmwgfx/SVGA3D, vboxvideo) expose a renderD* node
+# and should keep hardware GL for apps, but serialize every draw call through a
+# single VM command queue and choke on heavy compositor blur/shadows/8x MSAA
+# and multi-threaded QSG OpenGL contexts.
+is_virtual_gpu_or_vm() {
+  if command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt -q --vm 2>/dev/null; then
+    return 0
+  fi
+  local drm="${TSUKUYOMI_DRM_CLASS_DIR:-/sys/class/drm}" uevent
+  for uevent in "$drm"/card[0-9]*/device/uevent; do
+    [[ -r $uevent ]] || continue
+    if grep -Eq '^DRIVER=(virtio_gpu|qxl|bochs-drm|vmwgfx|vboxvideo|cirrus|simpledrm)$' "$uevent" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 warn_nvidia_driver_mismatch() {
   local version_path="${TSUKUYOMI_NVIDIA_MODULE_VERSION_PATH:-${TSUKUYOMI_NVIDIA_VERSION_PATH:-/sys/module/nvidia/version}}"
   local modinfo_command="${TSUKUYOMI_MODINFO_COMMAND:-modinfo}"
@@ -124,6 +142,12 @@ if needs_software_renderer; then
   export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
   export GALLIUM_DRIVER=llvmpipe
   export TSUKUYOMI_SOFTWARE_RENDERER=1
+  export TSUKUYOMI_VM=1
+  export QSG_RENDER_LOOP=basic
+elif is_virtual_gpu_or_vm; then
+  export TSUKUYOMI_VM=1
+  export TSUKUYOMI_SOFTWARE_RENDERER=1
+  export QSG_RENDER_LOOP=basic
 fi
 
 warn_nvidia_driver_mismatch

@@ -39,7 +39,7 @@ tsukuyomi_cfg_timezone() {
   fi
   log "timezone: %s" "$tz"
   run ln -sf "/usr/share/zoneinfo/$tz" /mnt/etc/localtime
-  run arch-chroot /mnt hwclock --systohc
+  run arch-chroot /mnt hwclock --systohc || log "warning: could not sync hardware clock (no RTC)"
   run arch-chroot /mnt systemctl enable systemd-timesyncd.service
 }
 
@@ -100,9 +100,9 @@ tsukuyomi_cfg_account() {
   run arch-chroot /mnt groupadd -f i2c
   run btrfs subvolume create "/mnt/home/$name"
   if [[ -n $full ]]; then
-    run arch-chroot /mnt useradd -M -U -d "/home/$name" -s "$shell_bin" -G wheel,video,i2c,input,audio -c "$full" "$name"
+    run arch-chroot /mnt useradd -M -U -d "/home/$name" -s "$shell_bin" -G wheel,i2c -c "$full" "$name"
   else
-    run arch-chroot /mnt useradd -M -U -d "/home/$name" -s "$shell_bin" -G wheel,video,i2c,input,audio "$name"
+    run arch-chroot /mnt useradd -M -U -d "/home/$name" -s "$shell_bin" -G wheel,i2c "$name"
   fi
 
   printf '%s:%s\n' "$name" "$TSUKUYOMI_PASSWORD_HASH" | run_secret \
@@ -120,15 +120,15 @@ tsukuyomi_cfg_initramfs() {
     content='HOOKS=(base udev autodetect microcode modconf kms keyboard keymap consolefont plymouth block encrypt filesystems btrfs-overlayfs fsck)'
   fi
   [[ ${TSUKUYOMI_ENCRYPT:-0} == 1 ]] || content=$(printf '%s\n' "$content" | sed -E '/^HOOKS=/ s/ encrypt\b//')
+  if [[ " ${TSUKUYOMI_HW_SECTIONS:-} " == *" nvidia "* ]]; then
+    content=$(printf '%s\n' "$content" | sed -E 's|^MODULES=\(\)|MODULES=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)|')
+  fi
   run mkdir -p /mnt/etc/mkinitcpio.conf.d
   write_file /mnt/etc/mkinitcpio.conf.d/tsukuyomi.conf <<<"$content"
 }
 
 tsukuyomi_cfg_crypttab() {
-  [[ ${TSUKUYOMI_ENCRYPT:-0} == 1 ]] || return 0
-  local luks_uuid
-  luks_uuid=$(dev_uuid "$LUKS_PART") || die "could not read LUKS UUID of %s" "$LUKS_PART"
-  write_file /mnt/etc/crypttab <<EOF
-root UUID=$luks_uuid none luks
-EOF
+  # Root LUKS mapping is opened by initramfs (busybox encrypt hook via cryptdevice=...).
+  # Do not duplicate root in /etc/crypttab, which causes systemd-cryptsetup@root conflicts.
+  return 0
 }
