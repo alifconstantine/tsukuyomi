@@ -1,0 +1,9 @@
+[Unit]
+Description=Tsukuyomi DroidBridge idle container sleep check
+ConditionPathExists=/var/lib/waydroid/waydroid.cfg
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/tsukuyomi/tsukuyomi-droid-watch --check-idle
+Slice=session.slice

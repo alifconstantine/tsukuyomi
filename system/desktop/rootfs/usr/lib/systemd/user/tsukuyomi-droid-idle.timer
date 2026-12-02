@@ -1,0 +1,13 @@
+[Unit]
+Description=Periodically check whether idle Waydroid container can sleep
+PartOf=ryoku-session.target
+ConditionPathExists=/var/lib/waydroid/waydroid.cfg
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Timer]
+OnActiveSec=2min
+OnUnitActiveSec=2min
+AccuracySec=30s
+
+[Install]
+WantedBy=ryoku-session.target

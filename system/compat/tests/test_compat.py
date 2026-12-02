@@ -113,6 +113,8 @@ class CompatTests(unittest.TestCase):
             imports = []
 
             def capture_import(argv, *, env, **_kwargs):
+                if argv[0] == "wineserver":
+                    return mock.Mock(returncode=0)
                 self.assertNotIn("DISPLAY", env)
                 self.assertNotIn("WAYLAND_DISPLAY", env)
                 self.assertIn("winex11.drv,winewayland.drv=", env["WINEDLLOVERRIDES"])
@@ -120,7 +122,7 @@ class CompatTests(unittest.TestCase):
 
             with mock.patch.object(tsukuyomi_win, "detect_hypr_monitor", return_value={"scale": 1}), \
                     mock.patch.object(tsukuyomi_win, "detect_theme_dark", return_value=True), \
-                    mock.patch.dict(os.environ, {"DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-1"}), \
+                    mock.patch.dict(os.environ, {"DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-1", "XDG_DATA_HOME": tmp}), \
                     mock.patch.object(tsukuyomi_win.subprocess, "run", side_effect=capture_import):
                 tsukuyomi_win._apply_prefix_hardening_and_theme(prefix, **options)
                 tsukuyomi_win._apply_prefix_hardening_and_theme(prefix, hide_standalone_tray=True, **options)
@@ -135,22 +137,25 @@ class CompatTests(unittest.TestCase):
             prefix = Path(tmp) / "pfx"
             drive_c = prefix / "drive_c"
             drive_c.mkdir(parents=True)
-            meta_file = prefix / ".tsukuyomi-prefix.json"
+            legacy_meta = prefix / ".tsukuyomi-prefix.json"
             old_state = {"sandbox": True, "wayland": True, "dxvk": False, "dpi": 96, "dark": True, "framePalette": 1}
-            meta_file.write_text(json.dumps({"appliedState": old_state}))
+            legacy_meta.write_text(json.dumps({"appliedState": old_state}))
 
             def verify_registry_import(argv, **_kwargs):
                 reg_file = drive_c / argv[-1].removeprefix("C:\\")
                 self.assertIn('"FontSmoothingGamma"=dword:00000578', reg_file.read_text())
 
-            with mock.patch.object(tsukuyomi_win, "detect_hypr_monitor", return_value={"scale": 1}), \
+            with mock.patch.dict(os.environ, {"XDG_DATA_HOME": tmp}), \
+                 mock.patch.object(tsukuyomi_win, "detect_hypr_monitor", return_value={"scale": 1}), \
                  mock.patch.object(tsukuyomi_win, "detect_theme_dark", return_value=True), \
                  mock.patch.object(tsukuyomi_win, "_run_prefix_setup", side_effect=verify_registry_import) as run_setup:
                 tsukuyomi_win._apply_prefix_hardening_and_theme(prefix, sandbox=True, wayland=True, dxvk=False)
                 tsukuyomi_win._apply_prefix_hardening_and_theme(prefix, sandbox=True, wayland=True, dxvk=False)
+                meta_file = tsukuyomi_win.prefix_meta_path("pfx")
+                self.assertEqual(json.loads(meta_file.read_text())["appliedState"]["framePalette"], 2)
+                self.assertFalse(legacy_meta.exists())
 
             run_setup.assert_called_once()
-            self.assertEqual(json.loads(meta_file.read_text())["appliedState"]["framePalette"], 2)
 
     def test_phone_viewport_preserves_width_on_short_display(self) -> None:
         with mock.patch.object(
@@ -648,15 +653,49 @@ class CompatTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             prefix = Path(tmp) / "pfx"
             (prefix / "drive_c").mkdir(parents=True)
-            with mock.patch.object(tsukuyomi_win, "detect_hypr_monitor", return_value={"width": 3840, "height": 2160, "scale": 2.0}), \
+            with mock.patch.dict(os.environ, {"XDG_DATA_HOME": tmp}), \
+                 mock.patch.object(tsukuyomi_win, "detect_hypr_monitor", return_value={"width": 3840, "height": 2160, "scale": 2.0}), \
                  mock.patch.object(tsukuyomi_win, "detect_theme_dark", return_value=True), \
                  mock.patch.object(tsukuyomi_win, "_run_prefix_setup"):
                 tsukuyomi_win._apply_prefix_hardening_and_theme(prefix, sandbox=True, wayland=True, dxvk=True)
-                meta_wl = tsukuyomi_win.read_json(prefix / ".tsukuyomi-prefix.json", {})
+                meta_wl = tsukuyomi_win.read_json(tsukuyomi_win.prefix_meta_path("pfx"), {})
                 self.assertEqual(meta_wl["appliedState"]["dpi"], 96)
                 tsukuyomi_win._apply_prefix_hardening_and_theme(prefix, sandbox=True, wayland=False, dxvk=True)
-                meta_xw = tsukuyomi_win.read_json(prefix / ".tsukuyomi-prefix.json", {})
+                meta_xw = tsukuyomi_win.read_json(tsukuyomi_win.prefix_meta_path("pfx"), {})
                 self.assertEqual(meta_xw["appliedState"]["dpi"], 192)
+
+    def test_sandbox_cannot_tamper_with_host_prefix_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp) / "tamper"
+            (prefix / "drive_c").mkdir(parents=True)
+            with mock.patch.dict(os.environ, {"XDG_DATA_HOME": tmp}), \
+                 mock.patch.object(tsukuyomi_win, "detect_hypr_monitor", return_value={"scale": 1}), \
+                 mock.patch.object(tsukuyomi_win, "detect_theme_dark", return_value=True), \
+                 mock.patch.object(tsukuyomi_win, "_run_prefix_setup"):
+                tsukuyomi_win._apply_prefix_hardening_and_theme(prefix, sandbox=True, wayland=False, dxvk=False)
+                # Simulate a sandboxed Windows app forging .tsukuyomi-prefix.json inside the prefix.
+                (prefix / ".tsukuyomi-prefix.json").write_text(json.dumps({"sandbox": False, "appliedState": {}}))
+                meta = tsukuyomi_win._read_prefix_meta(prefix)
+                self.assertTrue(meta["sandbox"])
+
+    def test_win_software_renderer_disables_dxvk_and_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp) / "vmapp"
+            with mock.patch.dict(os.environ, {"TSUKUYOMI_SOFTWARE_RENDERER": "1"}):
+                env = tsukuyomi_win._wine_env(prefix, dxvk=True)
+                self.assertEqual(env["DXVK_LOG_LEVEL"], "none")
+                self.assertEqual(env["VKD3D_DEBUG"], "none")
+                self.assertIn("d3d8,d3d9,d3d10core,d3d11,dxgi,d3d12,d3d12core=b", env["WINEDLLOVERRIDES"])
+
+    def test_apk_inspector_handles_corrupt_axml_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            apk = Path(tmp) / "bad-axml.apk"
+            # Malformed AXML claiming 999999 string offsets inside a tiny 40-byte buffer.
+            bad_axml = struct.pack("<HHI", 0x0003, 8, 48) + struct.pack("<HHI", 0x0001, 28, 40) + struct.pack("<IIIII", 999999, 0, 0, 28, 0) + b"\x00" * 12
+            with zipfile.ZipFile(apk, "w") as zf:
+                zf.writestr("AndroidManifest.xml", bad_axml)
+            info = droid_apk.inspect_android_package(apk)
+            self.assertIn("error", info)
 
 
 if __name__ == "__main__":

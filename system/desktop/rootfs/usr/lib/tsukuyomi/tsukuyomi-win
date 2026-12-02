@@ -22,10 +22,12 @@ from typing import Optional
 from compat_common import (
     atomic_write_json,
     atomic_write_text,
+    cleanup_stale_previews,
     decode_file_uri,
     detect_hypr_monitor,
     detect_theme_dark,
     format_desktop_exec,
+    is_software_renderer,
     read_json,
     refresh_desktop_caches,
     run_cmd,
@@ -59,6 +61,24 @@ def win_root() -> Path:
 
 def prefixes_dir() -> Path:
     return win_root() / "prefixes"
+
+
+def meta_dir() -> Path:
+    return win_root() / "meta"
+
+
+def prefix_meta_path(slug: str) -> Path:
+    return meta_dir() / f"{validate_slug(slug)}.json"
+
+
+def _read_prefix_meta(prefix: Path) -> dict:
+    # Prefer host-side metadata outside the sandboxed prefix directory so
+    # sandboxed Windows apps cannot tamper with appliedState or sandbox flags.
+    host_meta = read_json(prefix_meta_path(prefix.name), None)
+    if isinstance(host_meta, dict):
+        return host_meta
+    legacy = read_json(_prefix_path(prefix, ".tsukuyomi-prefix.json"), {})
+    return legacy if isinstance(legacy, dict) else {}
 
 
 def apps_dir() -> Path:
@@ -133,22 +153,45 @@ def check_status() -> dict[str, object]:
     }
 
 
+def _has_hardware_vulkan() -> bool:
+    if is_software_renderer():
+        return False
+    icd_dirs = (Path("/usr/share/vulkan/icd.d"), Path("/etc/vulkan/icd.d"))
+    for d in icd_dirs:
+        if not d.is_dir():
+            continue
+        for f in d.glob("*.json"):
+            low = f.name.lower()
+            if "lvp" in low or "virtio" in low or "swiftshader" in low:
+                continue
+            return True
+    return False
+
+
 def _wine_env(
     prefix: Path, *, wayland: bool = False, dxvk: bool = True,
-    runner: str = "wine", headless: bool = False,
+    runner: str = "wine", headless: bool = False, skip_runtime_installers: bool = False,
 ) -> dict[str, str]:
     env = os.environ.copy()
     env["WINEPREFIX"] = str(prefix)
     env["WINEARCH"] = "win64"
     env["WINEDEBUG"] = env.get("WINEDEBUG", "-all")
-    env["WINE_NTSYNC"] = "1"
+    if Path("/dev/ntsync").exists() or Path("/sys/module/ntsync").exists():
+        env["WINE_NTSYNC"] = "1"
+    else:
+        env.setdefault("WINEFSYNC", "1")
+        env.setdefault("WINEESYNC", "1")
+    dxvk_effective = dxvk and not is_software_renderer()
+    env.setdefault("DXVK_LOG_LEVEL", "none")
+    env.setdefault("VKD3D_DEBUG", "none")
+    env["DXVK_STATE_CACHE_PATH"] = str(_prefix_path(prefix, ".cache/dxvk"))
     overrides = ["winemenubuilder.exe=d"]
-    if dxvk:
+    if dxvk_effective:
         overrides.append("d3d8,d3d9,d3d10core,d3d11,dxgi,d3d12,d3d12core=n,b")
     else:
         overrides.append("d3d8,d3d9,d3d10core,d3d11,dxgi,d3d12,d3d12core=b")
     for directory, dll in (("mono", "mscoree"), ("gecko", "mshtml")):
-        if not any(Path("/usr/share/wine", directory).glob("*")):
+        if skip_runtime_installers or not any(Path("/usr/share/wine", directory).glob("*")):
             overrides.append(f"{dll}=")
     if headless:
         env.pop("DISPLAY", None)
@@ -291,16 +334,17 @@ def _apply_prefix_hardening_and_theme(
     dpi = 96 if wayland else int(round(96 * scale))
     dark = not light_setup and detect_theme_dark()
 
+    dxvk_effective = dxvk and not is_software_renderer()
     state_sig = {
         "sandbox": sandbox,
         "wayland": wayland,
-        "dxvk": dxvk,
+        "dxvk": dxvk_effective,
         "dpi": dpi,
         "dark": dark,
         "framePalette": 2,
     }
-    meta_file = _prefix_path(prefix, ".tsukuyomi-prefix.json")
-    prev_meta = read_json(meta_file, {})
+    meta_file = prefix_meta_path(prefix.name)
+    prev_meta = _read_prefix_meta(prefix)
     prev_state = prev_meta.get("appliedState", {}) if isinstance(prev_meta, dict) else {}
     # This is a Wine prefix setting, including when several apps share a prefix.
     hide_standalone_tray = hide_standalone_tray or (
@@ -336,9 +380,10 @@ def _apply_prefix_hardening_and_theme(
         if not z_drive.exists():
             z_drive.symlink_to("/")
 
-    # Install DXVK/VKD3D DLLs into prefix if available
-    if dxvk:
-        for base_dir in (Path("/usr/share/dxvk"), Path("/usr/share/vkd3d-proton"), Path("/usr/lib/vkd3d-proton")):
+    # Install or cleanly remove DXVK/VKD3D DLL symlinks in prefix
+    dxvk_dirs = (Path("/usr/share/dxvk"), Path("/usr/share/vkd3d-proton"), Path("/usr/lib/vkd3d-proton"))
+    if dxvk_effective:
+        for base_dir in dxvk_dirs:
             if not base_dir.is_dir():
                 continue
             for arch_src, win_dst in (("x64", "system32"), ("x32", "syswow64"), ("x86", "syswow64")):
@@ -350,6 +395,20 @@ def _apply_prefix_hardening_and_theme(
                         if not target.exists() or target.is_symlink():
                             target.unlink(missing_ok=True)
                             target.symlink_to(dll)
+    else:
+        for win_dst in ("system32", "syswow64"):
+            dst_dir = _prefix_path(prefix, f"drive_c/windows/{win_dst}")
+            if not dst_dir.is_dir():
+                continue
+            for dll_name in ("d3d8.dll", "d3d9.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll", "d3d12.dll", "d3d12core.dll"):
+                target = dst_dir / dll_name
+                if target.is_symlink():
+                    try:
+                        resolved = target.resolve()
+                        if any(resolved.is_relative_to(d) for d in dxvk_dirs if d.exists()):
+                            target.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
     # Apply DPI, ClearType, Dark/Light theme, and Wayland/X11 driver registry
     graphics_drv = "wayland,x11" if wayland else "x11"
@@ -423,7 +482,7 @@ def _apply_prefix_hardening_and_theme(
         tf.write(reg_content)
         reg_file = Path(tf.name)
     try:
-        env = _wine_env(prefix, wayland=wayland, dxvk=dxvk, headless=True)
+        env = _wine_env(prefix, wayland=wayland, dxvk=dxvk_effective, headless=True, skip_runtime_installers=True)
         if sandbox:
             _run_prefix_setup(
                 ["wine", "regedit", "/S", f"C:\\{reg_file.name}"], env=env, prefix=prefix,
@@ -434,6 +493,11 @@ def _apply_prefix_hardening_and_theme(
                 ["wine", "regedit", "/S", str(reg_file)], env=env,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=True,
             )
+            if shutil.which("wineserver"):
+                subprocess.run(
+                    ["wineserver", "-w"], env=env,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20,
+                )
     finally:
         reg_file.unlink(missing_ok=True)
 
@@ -443,12 +507,15 @@ def _apply_prefix_hardening_and_theme(
             "slug": prefix.name,
             "sandbox": sandbox,
             "wayland": wayland,
-            "dxvk": dxvk,
+            "dxvk": dxvk_effective,
             "appliedState": state_sig,
             "updatedAt": int(time.time()),
         }
     )
     atomic_write_json(meta_file, meta)
+    legacy_meta = _prefix_path(prefix, ".tsukuyomi-prefix.json")
+    if legacy_meta.is_file():
+        legacy_meta.unlink(missing_ok=True)
 
 
 def _ensure_prefix(
@@ -462,7 +529,9 @@ def _ensure_prefix(
     is_new = not all((prefix / name).is_file() for name in ("system.reg", "user.reg"))
     prefix.mkdir(parents=True, exist_ok=True)
     if is_new:
-        env = _wine_env(prefix, wayland=wayland, dxvk=dxvk, headless=True)
+        # Mask wine-mono/wine-gecko during initial prefix bootstrap to avoid a
+        # 20-45s / 600 MiB unpack stall on every new app prefix.
+        env = _wine_env(prefix, wayland=wayland, dxvk=dxvk, headless=True, skip_runtime_installers=True)
         _run_prefix_setup(
             ["wineboot", "--init"], env=env, prefix=prefix, sandbox=sandbox, timeout=150,
         )
@@ -699,15 +768,18 @@ def _build_bwrap_argv(
         "--clearenv",
         "--setenv", "PATH", "/usr/bin:/bin",
     ]
+    if not env.get("DISPLAY"):
+        bwrap.insert(6, "--unshare-ipc")
     if lock_fd is not None:
         bwrap.extend(["--sync-fd", str(lock_fd)])
     session_vars = {
         "USER", "LOGNAME", "HOME", "LANG", "LANGUAGE", "DISPLAY", "WAYLAND_DISPLAY",
         "XAUTHORITY", "XDG_RUNTIME_DIR", "WINEPREFIX", "WINEARCH", "WINEDEBUG",
-        "WINE_NTSYNC", "WINEDLLOVERRIDES", "DRI_PRIME",
+        "WINE_NTSYNC", "WINEFSYNC", "WINEESYNC", "WINEDLLOVERRIDES", "DRI_PRIME",
+        "DXVK_LOG_LEVEL", "VKD3D_DEBUG", "DXVK_STATE_CACHE_PATH",
         "XCURSOR_THEME", "XCURSOR_SIZE", "MESA_VK_DEVICE_SELECT", "VK_ICD_FILENAMES",
         "__NV_PRIME_RENDER_OFFLOAD", "__GLX_VENDOR_LIBRARY_NAME", "__VK_LAYER_NV_optimus",
-        "LIBGL_ALWAYS_SOFTWARE", "TSUKUYOMI_SOFTWARE_RENDERER",
+        "LIBGL_ALWAYS_SOFTWARE", "TSUKUYOMI_SOFTWARE_RENDERER", "TSUKUYOMI_VM",
     }
     for key, value in env.items():
         if key in session_vars or key.startswith("LC_"):
@@ -1056,6 +1128,11 @@ def _install_in_prefix(
     else:
         argv = base_bin + [str(src)] + lnk_extra_args
         subprocess.run(argv, env=env, cwd=src.parent, stdout=sys.stderr, check=True)
+        if runner == "wine" and shutil.which("wineserver"):
+            subprocess.run(
+                ["wineserver", "-w"], env=env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+            )
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         candidates = scan_shortcuts(prefix, before_lnks, before_exes)
     for candidate in candidates:
@@ -1084,9 +1161,7 @@ def cmd_export_desktop(args: argparse.Namespace) -> int:
     if not prefix.is_dir():
         print(json.dumps({"ok": False, "error": f"Unknown prefix: {slug}"}))
         return 1
-    meta = read_json(prefix / ".tsukuyomi-prefix.json", {})
-    if not isinstance(meta, dict):
-        meta = {}
+    meta = _read_prefix_meta(prefix)
     selected = json.loads(args.select)
     exported = []
     for item in selected:
@@ -1208,7 +1283,7 @@ def _launch_registered_app(args: argparse.Namespace, rec: dict, prefix: Path, ex
     # and leave its controls unresponsive on software-rendered XWayland.
     is_electron = antigravity or (exe.parent / "resources" / "app.asar").exists() or (exe.parent / "chrome_elf.dll").exists()
     if (is_electron and runner == "wine" and not wayland
-            and env.get("TSUKUYOMI_SOFTWARE_RENDERER") == "1"
+            and is_software_renderer()
             and "--disable-gpu" not in extra_args and "--disable-gpu" not in args.extra_args):
         extra_args.append("--disable-gpu")
     converted_user_args: list[str] = []
@@ -1261,8 +1336,8 @@ def cmd_list(_args: argparse.Namespace) -> int:
     if prefixes_dir().is_dir():
         for d in sorted(prefixes_dir().iterdir()):
             if d.is_dir():
-                meta = read_json(d / ".tsukuyomi-prefix.json", {})
-                prefixes.append({"slug": d.name, "path": str(d), "meta": meta if isinstance(meta, dict) else {}})
+                meta = _read_prefix_meta(d)
+                prefixes.append({"slug": d.name, "path": str(d), "meta": meta})
     print(json.dumps({"apps": apps, "prefixes": prefixes, "config": load_config()}))
     return 0
 
@@ -1286,7 +1361,10 @@ def cmd_configure(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}))
         return 1
-    _write_desktop_entry(rec)
+    if (applications_dir() / f"tsukuyomi-win-{app_id}.desktop").is_file():
+        atomic_write_json(apps_dir() / f"{app_id}.json", rec)
+    else:
+        _write_desktop_entry(rec)
     print(json.dumps({"ok": True, "app": rec}))
     return 0
 
@@ -1297,7 +1375,10 @@ def cmd_toggle_wayland(args: argparse.Namespace) -> int:
     if not isinstance(rec, dict):
         return 1
     rec["wayland"] = not bool(rec.get("wayland", False))
-    _write_desktop_entry(rec)
+    if (applications_dir() / f"tsukuyomi-win-{app_id}.desktop").is_file():
+        atomic_write_json(apps_dir() / f"{app_id}.json", rec)
+    else:
+        _write_desktop_entry(rec)
     mode_txt = "Native Wayland" if rec["wayland"] else "XWayland"
     if shutil.which("notify-send"):
         run_cmd(["notify-send", "Tsukuyomi WinBridge", f"{rec['name']}: switched to {mode_txt}"])
@@ -1362,7 +1443,10 @@ def _remove_registered_app(app_id: str, rec_path: Path, prefix: Path) -> None:
         if other != rec_path
     )
     if not keep_prefix and prefix.is_dir():
+        if shutil.which("wineserver"):
+            run_cmd(["wineserver", "-k"], env=_wine_env(prefix, headless=True), timeout=5)
         shutil.rmtree(prefix)
+        prefix_meta_path(prefix.name).unlink(missing_ok=True)
 
     (applications_dir() / f"tsukuyomi-win-{app_id}.desktop").unlink(missing_ok=True)
     (icons_hicolor_dir() / f"tsukuyomi-win-{app_id}.png").unlink(missing_ok=True)
@@ -1386,7 +1470,7 @@ def cmd_force_stop(args: argparse.Namespace) -> int:
     # Also terminate any host processes whose environ holds this WINEPREFIX (e.g. bwrap supervisor).
     marker = os.fsencode(f"WINEPREFIX={prefix}")
     my_pid = os.getpid()
-    killed = 0
+    targets: list[int] = []
     for proc_dir in Path("/proc").iterdir():
         if not proc_dir.name.isdigit():
             continue
@@ -1398,11 +1482,31 @@ def cmd_force_stop(args: argparse.Namespace) -> int:
         except OSError:
             continue
         if marker in raw_env.split(b"\0"):
+            targets.append(pid)
             try:
                 os.kill(pid, signal.SIGTERM)
-                killed += 1
             except OSError:
                 pass
+    if targets:
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline:
+            alive = []
+            for pid in targets:
+                try:
+                    os.kill(pid, 0)
+                    alive.append(pid)
+                except OSError:
+                    pass
+            if not alive:
+                break
+            targets = alive
+            time.sleep(0.15)
+        for pid in targets:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    killed = len(targets)
     print(json.dumps({"ok": True, "stopped": app_id, "terminated": killed}))
     return 0
 
@@ -1481,6 +1585,7 @@ def main(argv: list[str]) -> int:
         if info.get("error"):
             print(json.dumps(info))
             return 1
+        cleanup_stale_previews("tsukuyomi-win-preview-*.png")
         icon_tmp = xdg_runtime_dir() / f"tsukuyomi-win-preview-{os.getpid()}.png"
         icon_tmp.unlink(missing_ok=True)
         if extract_exe_icon_png(src, icon_tmp):

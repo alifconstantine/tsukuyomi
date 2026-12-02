@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import os
 import pwd
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -17,7 +19,11 @@ from typing import Optional
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 DRM_NODE_RE = re.compile(r"^/dev/dri/renderD[0-9]+$")
 WAYDROID_CFG = Path("/var/lib/waydroid/waydroid.cfg")
+WAYDROID_BASE_PROP = Path("/var/lib/waydroid/waydroid_base.prop")
 FSTAB_PATH = Path("/etc/fstab")
+FSTAB_LOCK = Path("/run/tsukuyomi-fstab.lock")
+WAYDROID_SCRIPT_URL = "https://github.com/casualsnek/waydroid_script.git"
+WAYDROID_SCRIPT_COMMIT = "4a50dabd97fcb632a608b1421105258862a5b994"
 
 
 def run_cmd(argv: list[str], *, check: bool = False, stream: bool = False) -> subprocess.CompletedProcess[str]:
@@ -78,6 +84,40 @@ def _update_cfg_section(section: str, updates: dict[str, str]) -> None:
     WAYDROID_CFG.write_text("\n".join(out) + "\n", encoding="utf-8")
 
 
+def _remove_cfg_keys(section: str, keys: set[str]) -> None:
+    if not WAYDROID_CFG.is_file() or not keys:
+        return
+    lines = WAYDROID_CFG.read_text(encoding="utf-8").splitlines()
+    out: list[str] = []
+    target_hdr = f"[{section.lower()}]"
+    in_sec = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_sec = stripped.lower() == target_hdr
+            out.append(line)
+            continue
+        if in_sec and "=" in line and not stripped.startswith("#"):
+            key = line.split("=", 1)[0].strip()
+            if key in keys:
+                continue
+        out.append(line)
+    WAYDROID_CFG.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+
+def _detect_android_release() -> str:
+    if WAYDROID_BASE_PROP.is_file():
+        try:
+            for line in WAYDROID_BASE_PROP.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("ro.build.version.release="):
+                    ver = line.split("=", 1)[1].strip()
+                    if re.fullmatch(r"[0-9]{1,2}", ver):
+                        return ver
+        except OSError:
+            pass
+    return "13"
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     img_dir = _find_offline_images()
     if args.offline and not img_dir:
@@ -113,8 +153,13 @@ def cmd_init(args: argparse.Namespace) -> int:
         props["ro.sf.lcd_density"] = "240" if width <= 560 else "220"
 
     _update_cfg_section("properties", props)
-    if args.drm_node and DRM_NODE_RE.match(args.drm_node) and Path(args.drm_node).exists():
-        _update_cfg_section("waydroid", {"drm_device": args.drm_node})
+    # Waydroid 1.6.3 already auto-skips NVIDIA render nodes; avoid pinning a
+    # fragile /dev/dri/renderD* index that can change across boots, and clear
+    # any legacy drm_device when switching to SwiftShader.
+    if args.gpu == "swiftshader" or not args.drm_node:
+        _remove_cfg_keys("waydroid", {"drm_device"})
+    elif DRM_NODE_RE.match(args.drm_node) and Path(args.drm_node).exists():
+        _remove_cfg_keys("waydroid", {"drm_device"})
 
     # Keep waydroid-container.service on-demand (not auto-started on boot) to avoid
     # reserving 1-2.5 GB RAM when Android apps are not in use.
@@ -131,6 +176,9 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 
 def _detect_default_gpu() -> str:
+    if shutil.which("systemd-detect-virt"):
+        if run_cmd(["systemd-detect-virt", "-q", "--vm"]).returncode == 0:
+            return "swiftshader"
     dri = Path("/dev/dri")
     if dri.is_dir():
         for node in sorted(dri.glob("renderD*")):
@@ -139,9 +187,26 @@ def _detect_default_gpu() -> str:
                 vendor = sys_vendor.read_text(encoding="utf-8").strip().lower()
             except OSError:
                 continue
-            if vendor in ("0x1002", "0x8086", "0x1af4"):
+            if vendor in ("0x1002", "0x8086"):
                 return "mesa"
     return "swiftshader"
+
+
+def _unprivileged_ids() -> tuple[int, int] | None:
+    raw = os.environ.get("PKEXEC_UID", "").strip()
+    if raw.isdigit():
+        uid = int(raw)
+        if uid > 0:
+            try:
+                pw = pwd.getpwuid(uid)
+                return pw.pw_uid, pw.pw_gid
+            except KeyError:
+                pass
+    try:
+        pw = pwd.getpwnam("nobody")
+        return pw.pw_uid, pw.pw_gid
+    except KeyError:
+        return None
 
 
 def cmd_addon(args: argparse.Namespace) -> int:
@@ -162,99 +227,183 @@ def cmd_addon(args: argparse.Namespace) -> int:
         if cmd_init(init_ns) != 0:
             return 1
 
-    print(f"Stopping waydroid-container before installing {addon}...", flush=True)
+    android_ver = _detect_android_release()
+    print(f"Stopping waydroid-container before installing {addon} (Android {android_ver})...", flush=True)
     run_cmd(["systemctl", "stop", "waydroid-container.service"])
     try:
         with tempfile.TemporaryDirectory(prefix="tsukuyomi-wd-addon-") as tmp:
-            repo_dir = Path(tmp) / "waydroid_script"
-            print("Cloning casualsnek/waydroid_script...", flush=True)
-            clone = run_cmd(
-                ["git", "clone", "--depth", "1", "https://github.com/casualsnek/waydroid_script.git", str(repo_dir)],
-                stream=True,
-            )
-            if clone.returncode != 0:
-                return 1
-            venv_dir = Path(tmp) / "venv"
-            run_cmd([sys.executable, "-m", "venv", str(venv_dir)], check=True)
-            pip_bin = str(venv_dir / "bin" / "pip")
-            py_bin = str(venv_dir / "bin" / "python")
-            req = repo_dir / "requirements.txt"
-            if req.is_file():
-                print("Installing waydroid_script Python dependencies...", flush=True)
-                pip_res = run_cmd([pip_bin, "install", "--quiet", "-r", str(req)], stream=True)
-                if pip_res.returncode != 0:
+            tmp_path = Path(tmp)
+            os.chmod(tmp_path, 0o755)
+            repo_dir = tmp_path / "waydroid_script"
+            repo_dir.mkdir(mode=0o755)
+            fetch_ids = _unprivileged_ids()
+            fetch_kwargs: dict[str, object] = {}
+            if fetch_ids is not None:
+                os.chown(repo_dir, fetch_ids[0], fetch_ids[1])
+                fetch_kwargs = {"user": fetch_ids[0], "group": fetch_ids[1]}
+
+            print(f"Fetching pinned waydroid_script ({WAYDROID_SCRIPT_COMMIT[:12]})...", flush=True)
+            for git_cmd in (
+                ["git", "-C", str(repo_dir), "init", "-q"],
+                ["git", "-C", str(repo_dir), "fetch", "--depth", "1", WAYDROID_SCRIPT_URL, WAYDROID_SCRIPT_COMMIT],
+                ["git", "-C", str(repo_dir), "checkout", "-q", "--detach", "FETCH_HEAD"],
+            ):
+                res = subprocess.run(git_cmd, shell=False, text=True, **fetch_kwargs)
+                if res.returncode != 0:
                     return 1
-            print(f"Running waydroid_script -a 13 install {addon}...", flush=True)
-            inst = run_cmd([py_bin, str(repo_dir / "main.py"), "-a", "13", "install", addon], stream=True)
+
+            rev = run_cmd(["git", "-C", str(repo_dir), "rev-parse", "HEAD"])
+            if rev.returncode != 0 or rev.stdout.strip() != WAYDROID_SCRIPT_COMMIT:
+                print("Pinned waydroid_script commit verification failed.", file=sys.stderr)
+                return 1
+
+            # Reuse system Python packages to avoid arbitrary PyPI installs as root.
+            py_bin = sys.executable
+            check_deps = run_cmd([py_bin, "-c", "import tqdm, requests, InquirerPy"])
+            if check_deps.returncode != 0:
+                venv_dir = tmp_path / "venv"
+                venv_dir.mkdir(mode=0o755)
+                if fetch_ids is not None:
+                    os.chown(venv_dir, fetch_ids[0], fetch_ids[1])
+                subprocess.run(
+                    [sys.executable, "-m", "venv", "--system-site-packages", str(venv_dir)],
+                    shell=False, check=True, **fetch_kwargs,
+                )
+                pip_bin = str(venv_dir / "bin" / "pip")
+                py_bin = str(venv_dir / "bin" / "python")
+                req = repo_dir / "requirements.txt"
+                if req.is_file():
+                    print("Installing missing waydroid_script Python dependencies (unprivileged)...", flush=True)
+                    pip_res = subprocess.run(
+                        [pip_bin, "install", "--quiet", "--no-build-isolation", "-r", str(req)],
+                        shell=False, text=True, **fetch_kwargs,
+                    )
+                    if pip_res.returncode != 0:
+                        return 1
+
+            print(f"Running waydroid_script -a {android_ver} install {addon}...", flush=True)
+            inst = run_cmd([py_bin, str(repo_dir / "main.py"), "-a", android_ver, "install", addon], stream=True)
             return inst.returncode
     finally:
         run_cmd(["systemctl", "start", "waydroid-container.service"])
 
 
+def _escape_fstab_field(path: Path) -> str:
+    return str(path).replace("\\", "\\134").replace(" ", "\\040").replace("\t", "\\011")
+
+
 def _update_fstab_bind(user: str, home: Path, host_dl: Path, droid_dl: Path, enable: bool) -> None:
     if not FSTAB_PATH.is_file():
         return
-    tag = f"# tsukuyomi-droid-shared-{user}"
-    lines = FSTAB_PATH.read_text(encoding="utf-8").splitlines()
-    filtered = [ln for ln in lines if tag not in ln]
-    if enable:
-        entry = (
-            f"{host_dl} {droid_dl} none "
-            f"bind,nofail,x-systemd.requires-mounts-for={home} 0 0 {tag}"
-        )
-        filtered.append(entry)
-    payload = "\n".join(filtered) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=".fstab.tsukuyomi.", dir=str(FSTAB_PATH.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp_name, 0o644)
-        os.replace(tmp_name, FSTAB_PATH)
-    except Exception:
+    FSTAB_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with open(FSTAB_LOCK, "w", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        tag = f"# tsukuyomi-droid-shared-{user}"
+        lines = FSTAB_PATH.read_text(encoding="utf-8").splitlines()
+        filtered = [ln for ln in lines if tag not in ln]
+        if enable:
+            entry = (
+                f"{_escape_fstab_field(host_dl)} {_escape_fstab_field(droid_dl)} none "
+                f"bind,nofail,x-systemd.requires-mounts-for={_escape_fstab_field(home)} 0 0 {tag}"
+            )
+            filtered.append(entry)
+        payload = "\n".join(filtered) + "\n"
+        fd, tmp_name = tempfile.mkstemp(prefix=".fstab.tsukuyomi.", dir=str(FSTAB_PATH.parent))
         try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp_name, 0o644)
+            os.replace(tmp_name, FSTAB_PATH)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+
+def _open_owned_dir_nofollow(root: Path, rel_parts: tuple[str, ...], uid: int, gid: int, create: bool) -> Path:
+    """Walk path components under a user's home with O_NOFOLLOW, refusing symlinks."""
+    cur_fd = os.open(str(root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(cur_fd)
+        if st.st_uid != uid:
+            raise PermissionError(f"Home directory {root} is not owned by UID {uid}")
+        for part in rel_parts:
+            if not part or part in (".", "..") or "/" in part:
+                raise ValueError(f"Invalid path component: {part!r}")
+            try:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                # Drop euid/egid so subdirectories are created directly with user ownership.
+                os.setegid(gid)
+                os.seteuid(uid)
+                try:
+                    os.mkdir(part, 0o755, dir_fd=cur_fd)
+                finally:
+                    os.seteuid(0)
+                    os.setegid(0)
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+            next_st = os.fstat(next_fd)
+            if not stat.S_ISDIR(next_st.st_mode) or next_st.st_uid != uid:
+                os.close(next_fd)
+                raise PermissionError(f"Refusing path component not owned by user: {part!r}")
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return root.joinpath(*rel_parts)
+    finally:
+        os.close(cur_fd)
 
 
 def cmd_bind_shared(args: argparse.Namespace) -> int:
-    user = args.user
-    if not USER_RE.match(user) or user == "root":
-        print(f"Invalid user: {user!r}", file=sys.stderr)
-        return 1
-    try:
-        pw = pwd.getpwnam(user)
-    except KeyError:
-        print(f"Unknown user: {user!r}", file=sys.stderr)
-        return 1
+    # Enforce caller identity strictly from PKEXEC_UID when invoked via pkexec.
+    pkexec_uid = os.environ.get("PKEXEC_UID", "").strip()
+    if pkexec_uid:
+        if not pkexec_uid.isdigit() or int(pkexec_uid) == 0:
+            print("Refusing privileged bind-shared without non-root PKEXEC_UID.", file=sys.stderr)
+            return 1
+        try:
+            pw = pwd.getpwuid(int(pkexec_uid))
+        except KeyError:
+            print(f"Unknown PKEXEC_UID: {pkexec_uid}", file=sys.stderr)
+            return 1
+        user = pw.pw_name
+    else:
+        user = args.user
+        if not USER_RE.match(user) or user == "root":
+            print(f"Invalid user: {user!r}", file=sys.stderr)
+            return 1
+        try:
+            pw = pwd.getpwnam(user)
+        except KeyError:
+            print(f"Unknown user: {user!r}", file=sys.stderr)
+            return 1
+
     home = Path(pw.pw_dir)
-    host_dl = home / "Downloads"
-    if not host_dl.is_dir():
-        return 1
-    droid_dl = home / ".local" / "share" / "waydroid" / "data" / "media" / "0" / "Download"
     enable = args.enable == "true"
+    try:
+        host_dl = _open_owned_dir_nofollow(home, ("Downloads",), pw.pw_uid, pw.pw_gid, create=False)
+        droid_dl = _open_owned_dir_nofollow(
+            home,
+            (".local", "share", "waydroid", "data", "media", "0", "Download"),
+            pw.pw_uid,
+            pw.pw_gid,
+            create=enable,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"Refusing unsafe shared downloads path: {exc}", file=sys.stderr)
+        return 1
+
     if enable:
-        droid_dl.mkdir(parents=True, exist_ok=True)
-        for parent in (
-            home / ".local" / "share" / "waydroid",
-            home / ".local" / "share" / "waydroid" / "data",
-            home / ".local" / "share" / "waydroid" / "data" / "media",
-            home / ".local" / "share" / "waydroid" / "data" / "media" / "0",
-            droid_dl,
-        ):
-            try:
-                if parent.exists() and parent.stat().st_uid == 0:
-                    os.chown(parent, pw.pw_uid, pw.pw_gid)
-            except OSError:
-                pass
-        # Grant tight POSIX ACL to Android media_rw (UID 1023) + host user UID.
+        # Grant tight POSIX ACL to Android media_rw (UID 1023) + host user UID without following symlinks.
         if shutil.which("setfacl"):
             acl_spec = f"u:1023:rwx,u:{pw.pw_uid}:rwx"
-            run_cmd(["setfacl", "-R", "-m", acl_spec, str(host_dl)])
-            run_cmd(["setfacl", "-R", "-d", "-m", acl_spec, str(host_dl)])
+            run_cmd(["setfacl", "-P", "-R", "-m", acl_spec, str(host_dl)])
+            run_cmd(["setfacl", "-P", "-R", "-d", "-m", acl_spec, str(host_dl)])
         mounted = run_cmd(["mountpoint", "-q", str(droid_dl)]).returncode == 0
         if not mounted:
             res = run_cmd(["mount", "--bind", str(host_dl), str(droid_dl)])
@@ -265,8 +414,8 @@ def cmd_bind_shared(args: argparse.Namespace) -> int:
         if droid_dl.exists() and run_cmd(["mountpoint", "-q", str(droid_dl)]).returncode == 0:
             run_cmd(["umount", str(droid_dl)])
         if shutil.which("setfacl"):
-            run_cmd(["setfacl", "-R", "-x", "u:1023", str(host_dl)])
-            run_cmd(["setfacl", "-R", "-d", "-x", "u:1023", str(host_dl)])
+            run_cmd(["setfacl", "-P", "-R", "-x", "u:1023", str(host_dl)])
+            run_cmd(["setfacl", "-P", "-R", "-d", "-x", "u:1023", str(host_dl)])
     _update_fstab_bind(user, home, host_dl, droid_dl, enable)
     return 0
 

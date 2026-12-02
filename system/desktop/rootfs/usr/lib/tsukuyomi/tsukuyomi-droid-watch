@@ -1,28 +1,34 @@
 #!/usr/bin/env python3
-"""Lightweight user session watcher that keeps Waydroid .desktop entries and icons synced."""
+"""Event-driven desktop sync and idle-sleep helper for Tsukuyomi DroidBridge."""
 
 from __future__ import annotations
 
+import argparse
 import shutil
-import signal
 import subprocess
 import time
 from pathlib import Path
 
-from compat_common import has_open_android_window, xdg_data_home
+from compat_common import has_open_android_window, xdg_data_home, xdg_runtime_dir
 
-RUNNING = True
 WAYDROID_CFG = Path("/var/lib/waydroid/waydroid.cfg")
 IDLE_SLEEP_SEC = 600.0  # Auto-sleep Android container after 10 minutes with zero open Waydroid windows
 
 
-def _stop(_sig: int, _frame: object) -> None:
-    global RUNNING
-    RUNNING = False
+def _container_active() -> bool:
+    try:
+        res = subprocess.run(
+            ["systemctl", "is-active", "--quiet", "waydroid-container.service"],
+            shell=False,
+            timeout=3,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def _waydroid_session_active() -> bool:
-    if not shutil.which("waydroid"):
+    if not _container_active() or not shutil.which("waydroid"):
         return False
     try:
         res = subprocess.run(["waydroid", "status"], capture_output=True, text=True, timeout=3)
@@ -31,18 +37,17 @@ def _waydroid_session_active() -> bool:
         return False
 
 
-def _needs_sync() -> dict[str, int]:
+def _needs_sync() -> bool:
     apps_dir = xdg_data_home() / "applications"
     icons_dir = xdg_data_home() / "waydroid" / "data" / "icons"
     hicolor_dir = xdg_data_home() / "icons" / "hicolor" / "256x256" / "apps"
-    pending: dict[str, int] = {}
 
     if apps_dir.is_dir():
         for p in apps_dir.glob("waydroid.*.desktop"):
             try:
                 text = p.read_text(encoding="utf-8", errors="ignore")
                 if "X-Tsukuyomi-Runtime=android" not in text:
-                    pending[str(p)] = p.stat().st_mtime_ns
+                    return True
             except OSError:
                 pass
 
@@ -53,52 +58,64 @@ def _needs_sync() -> dict[str, int]:
                 if not (apps_dir / f"waydroid.{pkg}.desktop").is_file():
                     continue
                 target = hicolor_dir / f"waydroid.{pkg}.png"
-                src_mtime = icon.stat().st_mtime_ns
-                if not target.is_file() or target.stat().st_mtime_ns < src_mtime:
-                    pending[str(icon)] = src_mtime
+                if not target.is_file() or target.stat().st_mtime_ns < icon.stat().st_mtime_ns:
+                    return True
             except OSError:
                 pass
 
-    return pending
+    return False
 
 
-def main() -> int:
-    signal.signal(signal.SIGTERM, _stop)
-    signal.signal(signal.SIGINT, _stop)
-
-    last_pending: dict[str, int] = {}
-    idle_since: float | None = None
-    last_idle_check = 0.0
-    while RUNNING:
-        # Sleep gently with zero disk scanning when Waydroid has never been initialized.
-        if not WAYDROID_CFG.is_file():
-            time.sleep(15.0)
-            continue
-
-        pending = _needs_sync()
-        if pending and pending != last_pending:
-            time.sleep(0.8)
-            subprocess.run(["/usr/lib/tsukuyomi/tsukuyomi-droid", "sync-desktop"], shell=False, capture_output=True)
-            last_pending = _needs_sync()
-        elif not pending:
-            last_pending = {}
-
-        now = time.monotonic()
-        if now - last_idle_check >= 30.0:
-            last_idle_check = now
-            if _waydroid_session_active():
-                if has_open_android_window():
-                    idle_since = None
-                elif idle_since is None:
-                    idle_since = now
-                elif now - idle_since >= IDLE_SLEEP_SEC:
-                    subprocess.run(["/usr/lib/tsukuyomi/tsukuyomi-droid", "sleep", "--idle"], shell=False, capture_output=True)
-                    idle_since = None
-            else:
-                idle_since = None
-
-        time.sleep(3.0)
+def run_sync_once() -> int:
+    if not WAYDROID_CFG.is_file():
+        return 0
+    if _needs_sync():
+        time.sleep(0.5)
+        subprocess.run(
+            ["/usr/lib/tsukuyomi/tsukuyomi-droid", "sync-desktop"],
+            shell=False,
+            capture_output=True,
+        )
     return 0
+
+
+def run_idle_check() -> int:
+    stamp_file = xdg_runtime_dir() / "tsukuyomi-droid-idle-since"
+    if not WAYDROID_CFG.is_file() or not _container_active():
+        stamp_file.unlink(missing_ok=True)
+        return 0
+    if not _waydroid_session_active() or has_open_android_window():
+        stamp_file.unlink(missing_ok=True)
+        return 0
+
+    now = time.time()
+    try:
+        since = float(stamp_file.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        try:
+            stamp_file.write_text(f"{now}\n", encoding="utf-8")
+        except OSError:
+            pass
+        return 0
+
+    if now - since >= IDLE_SLEEP_SEC:
+        subprocess.run(
+            ["/usr/lib/tsukuyomi/tsukuyomi-droid", "sleep", "--idle"],
+            shell=False,
+            capture_output=True,
+        )
+        stamp_file.unlink(missing_ok=True)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="tsukuyomi-droid-watch")
+    parser.add_argument("--once", action="store_true", help="Sync Waydroid desktop entries once and exit.")
+    parser.add_argument("--check-idle", action="store_true", help="Check if Waydroid has been idle and sleep it.")
+    args = parser.parse_args(argv)
+    if args.check_idle:
+        return run_idle_check()
+    return run_sync_once()
 
 
 if __name__ == "__main__":

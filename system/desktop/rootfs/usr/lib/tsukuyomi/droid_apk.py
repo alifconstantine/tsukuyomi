@@ -16,6 +16,20 @@ RES_STRING_POOL_TYPE = 0x0001
 RES_XML_TYPE = 0x0003
 RES_XML_RESOURCE_MAP_TYPE = 0x0180
 RES_XML_START_ELEMENT_TYPE = 0x0102
+MAX_MANIFEST_BYTES = 8 * 1024 * 1024
+MAX_ICON_BYTES = 4 * 1024 * 1024
+
+
+def _safe_read_zip_member(zf: zipfile.ZipFile, name: str, max_bytes: int) -> bytes:
+    """Read a ZIP member with a strict uncompressed streaming limit to block zip bombs."""
+    info = zf.getinfo(name)
+    if info.file_size > max_bytes:
+        raise ValueError(f"Archive entry {name!r} exceeds safe size limit.")
+    with zf.open(info, "r") as fh:
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"Archive entry {name!r} exceeds safe size limit.")
+    return data
 
 
 def _parse_axml_manifest(raw: bytes) -> dict[str, object]:
@@ -44,7 +58,11 @@ def _parse_axml_manifest(raw: bytes) -> dict[str, object]:
         if ctype == RES_STRING_POOL_TYPE and pos + 28 <= len(raw):
             string_count, _style_count, flags, strings_start, _styles_start = struct.unpack_from("<IIIII", raw, pos + 8)
             is_utf8 = bool(flags & (1 << 8))
-            offsets = struct.unpack_from(f"<{string_count}I", raw, pos + chdr_size)
+            table_start = pos + chdr_size
+            max_offsets = max(0, (pos + csize - table_start) // 4)
+            if string_count > max_offsets:
+                break
+            offsets = struct.unpack_from(f"<{string_count}I", raw, table_start)
             pool_base = pos + strings_start
             for off in offsets:
                 spos = pool_base + off
@@ -79,9 +97,12 @@ def _parse_axml_manifest(raw: bytes) -> dict[str, object]:
             _ns_idx, name_idx, attr_start, attr_size, attr_count = struct.unpack_from("<IIHHH", raw, pos + 16)
             tag = strings[name_idx] if 0 <= name_idx < len(strings) else ""
             attr_pos = pos + 16 + attr_start
+            if attr_size < 20:
+                pos += csize
+                continue
             for i in range(attr_count):
                 cur = attr_pos + i * attr_size
-                if cur + 20 > pos + csize:
+                if cur + 20 > pos + csize or cur + 20 > len(raw):
                     break
                 _ans, aname_idx, araw_idx, _tsize, _res0, data_type, data_val = struct.unpack_from("<IIIHBBI", raw, cur)
                 aname = strings[aname_idx] if 0 <= aname_idx < len(strings) else ""
@@ -110,7 +131,10 @@ def _parse_axml_manifest(raw: bytes) -> dict[str, object]:
 def _pick_best_apk_icon(zf: zipfile.ZipFile, preferred: str = "") -> Optional[bytes]:
     names = zf.namelist()
     if preferred and preferred in names:
-        return zf.read(preferred)
+        try:
+            return _safe_read_zip_member(zf, preferred, MAX_ICON_BYTES)
+        except ValueError:
+            pass
     candidates = [
         n
         for n in names
@@ -144,7 +168,10 @@ def _pick_best_apk_icon(zf: zipfile.ZipFile, preferred: str = "") -> Optional[by
         return (rank, zf.getinfo(name).file_size)
 
     best = max(candidates, key=score)
-    return zf.read(best)
+    try:
+        return _safe_read_zip_member(zf, best, MAX_ICON_BYTES)
+    except ValueError:
+        return None
 
 
 def inspect_android_package(pkg_path: Path, icon_out: Optional[Path] = None) -> dict[str, object]:
@@ -177,7 +204,7 @@ def inspect_android_package(pkg_path: Path, icon_out: Optional[Path] = None) -> 
             with zipfile.ZipFile(pkg_path, "r") as zf:
                 parsed: dict[str, object] = {}
                 if "AndroidManifest.xml" in zf.namelist():
-                    parsed = _parse_axml_manifest(zf.read("AndroidManifest.xml"))
+                    parsed = _parse_axml_manifest(_safe_read_zip_member(zf, "AndroidManifest.xml", MAX_MANIFEST_BYTES))
                     info["package"] = parsed.get("package", "")
                     info["version_name"] = parsed.get("version_name", "")
                     info["version_code"] = parsed.get("version_code", "")
@@ -248,7 +275,7 @@ def inspect_android_package(pkg_path: Path, icon_out: Optional[Path] = None) -> 
                     info["icon_extracted"] = True
 
                 info["abis"] = sorted(abis_set)
-    except (zipfile.BadZipFile, ValueError, OSError) as exc:
+    except (zipfile.BadZipFile, ValueError, OSError, struct.error) as exc:
         info["error"] = str(exc)
         return info
 

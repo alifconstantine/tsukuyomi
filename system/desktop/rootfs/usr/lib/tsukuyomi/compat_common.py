@@ -41,6 +41,37 @@ def xdg_runtime_dir() -> Path:
     return Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 
 
+def is_software_renderer() -> bool:
+    """Return True when running on a software renderer or virtualized VM GPU."""
+    if (
+        os.environ.get("TSUKUYOMI_SOFTWARE_RENDERER") == "1"
+        or os.environ.get("LIBGL_ALWAYS_SOFTWARE") == "1"
+        or os.environ.get("TSUKUYOMI_VM") == "1"
+    ):
+        return True
+    rt = os.environ.get("XDG_RUNTIME_DIR", "")
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    if rt and sig and (Path(rt) / "hypr" / sig / "tsukuyomi-software-renderer").is_file():
+        return True
+    return False
+
+
+def cleanup_stale_previews(glob_pattern: str, max_age_sec: float = 3600.0) -> None:
+    """Prune stale temporary preview PNGs in XDG_RUNTIME_DIR."""
+    import time
+
+    rt = xdg_runtime_dir()
+    if not rt.is_dir():
+        return
+    cutoff = time.time() - max_age_sec
+    for candidate in rt.glob(glob_pattern):
+        try:
+            if candidate.is_file() and candidate.stat().st_mtime < cutoff:
+                candidate.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def has_open_android_window() -> bool:
     try:
         result = run_cmd(["hyprctl", "clients", "-j"], timeout=3)

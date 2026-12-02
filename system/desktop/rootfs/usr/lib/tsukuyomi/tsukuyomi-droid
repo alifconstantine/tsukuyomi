@@ -22,10 +22,12 @@ from typing import Callable, Iterator, Optional
 from compat_common import (
     atomic_write_json,
     atomic_write_text,
+    cleanup_stale_previews,
     decode_file_uri,
     detect_hypr_monitor,
     format_desktop_exec,
     has_open_android_window,
+    is_software_renderer,
     read_json,
     refresh_desktop_caches,
     run_cmd,
@@ -146,12 +148,8 @@ def droid_lock(*, blocking: bool = True) -> Iterator[None]:
 
 
 def detect_gpu_info() -> dict[str, object]:
-    """Detect optimal GPU backend: prefer AMD/Intel/VirtIO Mesa on hybrid, else SwiftShader."""
-    sw_marker = False
-    rt = os.environ.get("XDG_RUNTIME_DIR", "")
-    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
-    if rt and sig and (Path(rt) / "hypr" / sig / "tsukuyomi-software-renderer").is_file():
-        sw_marker = True
+    """Detect optimal GPU backend: prefer AMD/Intel Mesa on bare metal, else SwiftShader."""
+    sw_marker = is_software_renderer()
 
     vendors: list[str] = []
     preferred_node = ""
@@ -159,7 +157,7 @@ def detect_gpu_info() -> dict[str, object]:
         try:
             v = dev.read_text(encoding="utf-8").strip().lower()
             vendors.append(v)
-            if not preferred_node and v in ("0x1002", "0x8086", "0x1af4"):
+            if not preferred_node and v in ("0x1002", "0x8086"):
                 node_name = dev.parent.parent.name
                 candidate = Path("/dev/dri") / node_name
                 if candidate.exists():
@@ -167,7 +165,7 @@ def detect_gpu_info() -> dict[str, object]:
         except OSError:
             pass
 
-    has_mesa = any(v in ("0x1002", "0x8086", "0x1af4") for v in vendors)
+    has_mesa = any(v in ("0x1002", "0x8086") for v in vendors)
     has_nvidia = "0x10de" in vendors
     mode = "mesa" if (has_mesa and not sw_marker) else "swiftshader"
     return {
@@ -227,8 +225,10 @@ def _session_running() -> bool:
 def check_status() -> dict[str, object]:
     gpu = detect_gpu_info()
     arm = detect_arm_translation()
+    container_active = _container_active()
+    session_running = _session_running() if container_active else False
     multi_win = True
-    if _container_active():
+    if session_running:
         res = run_cmd(["waydroid", "prop", "get", "persist.waydroid.multi_windows"], timeout=4)
         if res.returncode == 0 and "false" in res.stdout.lower():
             multi_win = False
@@ -237,8 +237,8 @@ def check_status() -> dict[str, object]:
         "gamescopeAvailable": bool(shutil.which("gamescope")),
         "initialized": _waydroid_initialized(),
         "offlineImages": _offline_images_present(),
-        "containerActive": _container_active(),
-        "sessionRunning": _session_running(),
+        "containerActive": container_active,
+        "sessionRunning": session_running,
         "multiWindows": multi_win,
         "gpu": gpu,
         "armTranslation": arm,
@@ -409,9 +409,20 @@ def _ensure_container_and_session(
     if fake_touch_pkg:
         validate_android_pkg(fake_touch_pkg)
         existing_ft = run_cmd(["waydroid", "prop", "get", "persist.waydroid.fake_touch"], timeout=4).stdout.strip()
-        if fake_touch_pkg not in existing_ft:
-            new_ft = f"{existing_ft},{fake_touch_pkg}.*".strip(",") if existing_ft and "not set" not in existing_ft.lower() else f"{fake_touch_pkg}.*"
-            run_cmd(["waydroid", "prop", "set", "persist.waydroid.fake_touch", new_ft], timeout=5)
+        if "not set" in existing_ft.lower():
+            entries: list[str] = []
+        else:
+            entries = [item.strip() for item in existing_ft.split(",") if item.strip()]
+        target_entry = f"{fake_touch_pkg}.*"
+        if target_entry not in entries and fake_touch_pkg not in entries:
+            entries.append(target_entry)
+            # Keep within Android's 91-byte PROP_VALUE_MAX by dropping oldest entries if needed.
+            while len(",".join(entries).encode("utf-8")) > 90 and len(entries) > 1:
+                entries.pop(0)
+            new_ft = ",".join(entries)
+            if len(new_ft.encode("utf-8")) <= 90:
+                run_cmd(["waydroid", "prop", "set", "persist.waydroid.fake_touch", new_ft], timeout=5)
+                need_restart = True
 
     if need_restart:
         stopped = run_cmd(["waydroid", "session", "stop"], timeout=15)
@@ -447,7 +458,6 @@ def _seed_default_stores_if_needed() -> None:
             if installed.returncode == 0:
                 continue
             if not apk.is_file():
-                seeded = False
                 continue
             res = run_cmd([PLATFORM, "install", str(apk)], timeout=90)
             seeded = seeded and res.returncode == 0
@@ -572,6 +582,15 @@ def sync_desktop() -> dict[str, object]:
             db_changed = True
         synced.append(pkg)
 
+    # Prune ghost entries from apps.json & orphaned icons when uninstalled inside Android.
+    synced_set = set(synced)
+    stale_pkgs = [pkg for pkg in list(db.keys()) if pkg not in synced_set]
+    for stale in stale_pkgs:
+        db.pop(stale, None)
+        (icons_hicolor_dir() / f"waydroid.{stale}.png").unlink(missing_ok=True)
+        db_changed = True
+        desktop_changed = True
+
     if db_changed:
         save_apps_db(db)
     if desktop_changed:
@@ -683,20 +702,25 @@ def cmd_launch(args: argparse.Namespace) -> int:
     mode = args.mode or str(rec.get("mode") or cfg.get("defaultMode") or "phone")
     software = detect_gpu_info()["mode"] == "swiftshader"
 
-    with droid_lock():
-        if mode == "game-gamescope":
-            res_str = str(cfg.get("gameResolution") or "1280x720")
-            try:
-                w_str, h_str = res_str.lower().split("x", 1)
-                w, h = int(w_str), int(h_str)
-            except ValueError:
-                w, h = 1280, 720
-            if shutil.which("gamescope") and not software:
+    if mode == "game-gamescope":
+        res_str = str(cfg.get("gameResolution") or "1280x720")
+        try:
+            w_str, h_str = res_str.lower().split("x", 1)
+            w, h = int(w_str), int(h_str)
+        except ValueError:
+            w, h = 1280, 720
+        if shutil.which("gamescope") and not software:
+            with droid_lock():
                 _ensure_container_ready()
                 # Stop host-bound session first so Waydroid binds to gamescope's WAYLAND_DISPLAY!
                 if _session_running():
                     if run_cmd(["waydroid", "session", "stop"], timeout=15).returncode != 0:
                         return 1
+            # Release droid_lock() before launching gamescope so droid-gamescope-entry
+            # does not deadlock waiting for our lock.
+            gs_log_path = xdg_runtime_dir() / "tsukuyomi-droid-gamescope.log"
+            gs_err = open(gs_log_path, "wb")
+            try:
                 game = subprocess.Popen(
                     [
                         "gamescope", "--expose-wayland",
@@ -707,18 +731,24 @@ def cmd_launch(args: argparse.Namespace) -> int:
                     ],
                     shell=False,
                     stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    stderr=gs_err,
                 )
-                try:
-                    game.wait(timeout=1)
-                except subprocess.TimeoutExpired:
-                    return 0
-                return 1
+            finally:
+                gs_err.close()
+            try:
+                rc = game.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                return 0
+            if rc == 0:
+                return 0
+            # Fall through to standard single-viewport landscape launch if gamescope failed.
+        with droid_lock():
             w, h = _fit_viewport(w, h)
             if not _ensure_container_and_session(multi_windows=False, width=w, height=h, fake_touch_pkg=pkg):
                 return 1
             return run_cmd(["waydroid", "app", "launch", pkg], timeout=20).returncode
 
+    with droid_lock():
         # SwiftShader and explicit phone sizes use a real Android viewport.
         # Resizing a freeform Waydroid frame can leave the app at its old size.
         phone_size = str(cfg["phoneSize"])
@@ -787,18 +817,37 @@ def cmd_resize(args: argparse.Namespace) -> int:
 
     resized = False
     if shutil.which("hyprctl"):
+        target_addr = ""
         window = run_cmd(["hyprctl", "activewindow", "-j"], timeout=3)
         if window.returncode == 0:
             try:
-                cls = str(json.loads(window.stdout).get("class") or "").lower()
+                info = json.loads(window.stdout)
+                cls = str(info.get("class") or "").lower()
                 if cls.startswith("waydroid.") or cls == "waydroid":
-                    geometry = f"hl.dsp.window.resize({{x = {win_w}, y = {win_h}}})"
-                    result = run_cmd(["hyprctl", "dispatch", geometry], timeout=3)
-                    resized = result.returncode == 0 and result.stdout.strip() == "ok"
-                    if resized:
-                        run_cmd(["hyprctl", "dispatch", "hl.dsp.window.center()"], timeout=3)
+                    target_addr = str(info.get("address") or "")
             except (ValueError, AttributeError):
                 pass
+        if not target_addr:
+            clients_res = run_cmd(["hyprctl", "clients", "-j"], timeout=3)
+            if clients_res.returncode == 0:
+                try:
+                    for client in json.loads(clients_res.stdout) or []:
+                        cls = str(client.get("class") or "").lower()
+                        if cls.startswith("waydroid.") or cls == "waydroid":
+                            target_addr = str(client.get("address") or "")
+                            break
+                except (ValueError, AttributeError):
+                    pass
+        if target_addr:
+            result = run_cmd(["hyprctl", "dispatch", "resizewindowpixel", f"exact {win_w} {win_h},address:{target_addr}"], timeout=3)
+            resized = result.returncode == 0 and result.stdout.strip() == "ok"
+            if not resized:
+                geometry = f"hl.dsp.window.resize({{x = {win_w}, y = {win_h}}})"
+                result = run_cmd(["hyprctl", "dispatch", geometry], timeout=3)
+                resized = result.returncode == 0 and result.stdout.strip() == "ok"
+            if resized:
+                run_cmd(["hyprctl", "dispatch", "focuswindow", f"address:{target_addr}"], timeout=3)
+                run_cmd(["hyprctl", "dispatch", "centerwindow"], timeout=3)
     if not resized:
         for prop, value in (("size", f"{w}x{h}"), ("density", str(dpi))):
             result = _adb_waydroid("shell", "wm", prop, value, timeout=5, connect=False)
@@ -813,6 +862,8 @@ def cmd_sleep(args: argparse.Namespace) -> int:
         with droid_lock(blocking=not args.idle):
             if args.idle and has_open_android_window():
                 return 0
+            if shutil.which("adb"):
+                run_cmd(["adb", "kill-server"], timeout=5)
             run_cmd(["waydroid", "session", "stop"], timeout=15)
             res = run_cmd(["systemctl", "stop", "waydroid-container.service"], timeout=15)
             print(json.dumps({"ok": res.returncode == 0}))
@@ -833,6 +884,13 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
             return _droid_failure(_droid_error(res, "Android could not remove the app."))
         (applications_dir() / f"waydroid.{pkg}.desktop").unlink(missing_ok=True)
         (icons_hicolor_dir() / f"waydroid.{pkg}.png").unlink(missing_ok=True)
+        # Prune uninstalled package from persist.waydroid.fake_touch.
+        ft_res = run_cmd(["waydroid", "prop", "get", "persist.waydroid.fake_touch"], timeout=4)
+        if ft_res.returncode == 0 and "not set" not in ft_res.stdout.lower():
+            cur_entries = [item.strip() for item in ft_res.stdout.strip().split(",") if item.strip()]
+            pruned = [item for item in cur_entries if item not in (pkg, f"{pkg}.*")]
+            if pruned != cur_entries:
+                run_cmd(["waydroid", "prop", "set", "persist.waydroid.fake_touch", ",".join(pruned)], timeout=5)
         db = load_apps_db()
         db.pop(pkg, None)
         save_apps_db(db)
@@ -901,6 +959,7 @@ def main(argv: list[str]) -> int:
         print(json.dumps(check_status()))
         return 0
     if args.cmd == "inspect":
+        cleanup_stale_previews("tsukuyomi-droid-preview-*.png")
         src = Path(decode_file_uri(args.file)).expanduser().resolve()
         icon_tmp = xdg_runtime_dir() / f"tsukuyomi-droid-preview-{os.getpid()}.png"
         icon_tmp.unlink(missing_ok=True)

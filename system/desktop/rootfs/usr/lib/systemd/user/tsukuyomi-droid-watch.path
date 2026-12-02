@@ -1,0 +1,12 @@
+[Unit]
+Description=Watch Waydroid desktop entries and icons for changes
+PartOf=ryoku-session.target
+ConditionPathExists=/var/lib/waydroid/waydroid.cfg
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Path]
+PathChanged=%h/.local/share/applications
+PathChanged=%h/.local/share/waydroid/data/icons
+
+[Install]
+WantedBy=ryoku-session.target

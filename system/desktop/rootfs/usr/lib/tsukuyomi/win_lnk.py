@@ -146,9 +146,10 @@ def extract_exe_icon_png(exe_path: Path, out_png: Path) -> bool:
     if not shutil.which("wrestool") or not shutil.which("icotool"):
         return False
 
+    resolved_exe = exe_path.resolve()
     with tempfile.TemporaryDirectory(prefix="tsukuyomi-ico-") as tmp:
         tmp_dir = Path(tmp)
-        res = run_cmd(["wrestool", "-x", "-t", "14", f"--output={tmp_dir}", str(exe_path)], timeout=10)
+        res = run_cmd(["wrestool", "-x", "-t", "14", f"--output={tmp_dir}", "--", str(resolved_exe)], timeout=10)
         if res.returncode != 0:
             return False
         icos = sorted(tmp_dir.glob("*.ico"))
@@ -156,7 +157,7 @@ def extract_exe_icon_png(exe_path: Path, out_png: Path) -> bool:
             return False
 
         # Pick the first/main icon group resource.
-        res_ico = run_cmd(["icotool", "-x", "-o", str(tmp_dir), str(icos[0])], timeout=10)
+        res_ico = run_cmd(["icotool", "-x", "-o", str(tmp_dir), "--", str(icos[0].resolve())], timeout=10)
         if res_ico.returncode != 0:
             return False
 

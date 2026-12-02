@@ -1,13 +1,9 @@
 [Unit]
-Description=Tsukuyomi DroidBridge desktop entry watcher
-PartOf=ryoku-session.target
+Description=Tsukuyomi DroidBridge desktop entry sync (event-driven)
+ConditionPathExists=/var/lib/waydroid/waydroid.cfg
 ConditionEnvironment=WAYLAND_DISPLAY
 
 [Service]
-ExecStart=/usr/lib/tsukuyomi/tsukuyomi-droid-watch
-Restart=on-failure
-RestartSec=3
+Type=oneshot
+ExecStart=/usr/lib/tsukuyomi/tsukuyomi-droid-watch --once
 Slice=session.slice
-
-[Install]
-WantedBy=ryoku-session.target

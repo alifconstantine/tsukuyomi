@@ -15,7 +15,8 @@ if ! $force; then
     esac
 fi
 
-state_dir="${XDG_RUNTIME_DIR:-/tmp}"
+state_dir="${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/tsukuyomi}"
+mkdir -p "$state_dir"
 state_file="$state_dir/tsukuyomi-droid-viewport-idx"
 presets=(phone tablet landscape compact)
 idx=0
