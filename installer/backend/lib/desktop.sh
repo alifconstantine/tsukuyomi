@@ -17,6 +17,9 @@ tsukuyomi_deploy_desktop() {
   tsukuyomi_seed_ryoku_dock "$user"
   run arch-chroot /mnt chown -R "$user:$user" "/home/$user"
   run arch-chroot /mnt chmod 0700 "/home/$user"
+  if [[ -x /mnt/usr/lib/tsukuyomi/seed-subshells ]]; then
+    run arch-chroot /mnt su -s /bin/bash "$user" -c '/usr/lib/tsukuyomi/seed-subshells' || true
+  fi
 
   local bin_name
   for bin_name in \
