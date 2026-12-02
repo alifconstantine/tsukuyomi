@@ -66,6 +66,12 @@ if command -v ryoku-monitor >/dev/null 2>&1; then
     timeout 2 ryoku-monitor autoscale >/dev/null 2>&1 || true
 fi
 
+# Seed pre-installed Ryoku subshells (Gokko barstyle + launcher) once before
+# starting the shell so Hub and RyoStore detect them offline on first boot.
+if [[ -x /usr/lib/tsukuyomi/seed-subshells ]]; then
+    /usr/lib/tsukuyomi/seed-subshells || true
+fi
+
 systemctl --user start ryoku-session.target
 systemctl --user restart xdg-desktop-portal-hyprland.service xdg-desktop-portal-gtk.service xdg-desktop-portal.service || true
 

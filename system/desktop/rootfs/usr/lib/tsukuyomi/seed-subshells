@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Pre-seed bundled Ryoku subshells (Gokko barstyle + launcher) into user state.
+
+Replicates RyoStore's exact receipt, durable view, and index layout so both
+Ryoku Hub and RyoStore recognize pre-installed subshells natively offline
+without overriding the user's active bar style (QS Bar Islands stays default).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SUBSHELLS_SHARE = Path("/usr/share/tsukuyomi/subshells")
+STAMP_NAME = "subshells-seeded-v1"
+
+BUNDLED_ITEMS = (
+    {
+        "category": "barstyles",
+        "id": "gokko",
+        "archive": "gokko-barstyle.tar.zst",
+        "receipt": "receipts/barstyles/gokko.json",
+        "view_root": "barstyle-views",
+        "index_file": "barstyles.json",
+        "extra_row": {"scene": "Scene.qml"},
+    },
+    {
+        "category": "launchers",
+        "id": "gokko",
+        "archive": "gokko-launcher.tar.zst",
+        "receipt": "receipts/launchers/gokko.json",
+        "view_root": "launcher-views",
+        "index_file": "launchers.json",
+        "extra_row": {"preview": ""},
+    },
+)
+
+
+def xdg_dir(env_key: str, fallback_rel: str) -> Path:
+    val = os.environ.get(env_key, "").strip()
+    if val:
+        return Path(val)
+    return Path.home() / fallback_rel
+
+
+def compute_view_path(view_root: str, item_id: str, receipt: dict) -> str:
+    h = hashlib.sha256()
+    h.update(item_id.encode("utf-8"))
+    h.update(b"\x00")
+    h.update(str(receipt["version"]).encode("utf-8"))
+    for entry in receipt.get("files", []):
+        h.update(b"\x00")
+        h.update(str(entry["destination"]).encode("utf-8"))
+        h.update(b"\x00")
+        h.update(str(entry["sha256"]).encode("utf-8"))
+    return f"{view_root}/{item_id}/{h.hexdigest()}"
+
+
+def write_json_atomic(path: Path, payload: object, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, separators=(",", ":"))
+            fh.write("\n")
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ensure_product_view(store_state: Path, data_dst: Path, view_rel: str, receipt: dict) -> None:
+    target = store_state / Path(view_rel)
+    if target.is_dir() and not target.is_symlink():
+        # Quick check that expected files exist
+        if all((target / Path(f["destination"])).is_file() for f in receipt.get("files", [])):
+            return
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(target.parent, 0o700)
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f".{target.name}.", dir=str(target.parent)))
+    os.chmod(tmp_dir, 0o700)
+    try:
+        for entry in receipt.get("files", []):
+            rel = Path(entry["destination"])
+            src = data_dst / rel
+            dst = tmp_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
+            mode = 0o755 if entry.get("mode") == "0755" else 0o644
+            os.chmod(dst, mode)
+            if sha256_file(dst) != entry["sha256"]:
+                raise ValueError(f"checksum mismatch for {rel}")
+        if target.exists() or target.is_symlink():
+            shutil.rmtree(target)
+        os.replace(tmp_dir, target)
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+
+def merge_index_row(index_path: Path, row: dict) -> None:
+    rows: list[dict] = []
+    if index_path.is_file():
+        try:
+            parsed = json.loads(index_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, list):
+                rows = [r for r in parsed if isinstance(r, dict) and r.get("id") != row["id"]]
+        except (OSError, ValueError):
+            rows = []
+    rows.append(row)
+    rows.sort(key=lambda r: str(r.get("id", "")))
+    write_json_atomic(index_path, rows, mode=0o600)
+
+
+def seed_item(spec: dict, data_home: Path, state_home: Path, share_dir: Path) -> None:
+    archive_path = share_dir / spec["archive"]
+    receipt_src = share_dir / spec["receipt"]
+    if not archive_path.is_file() or not receipt_src.is_file():
+        return
+
+    receipt = json.loads(receipt_src.read_text(encoding="utf-8"))
+    category = spec["category"]
+    item_id = spec["id"]
+
+    dest_parent = data_home / "ryoku" / category
+    dest_dir = dest_parent / item_id
+    dest_parent.mkdir(parents=True, exist_ok=True)
+
+    if not dest_dir.exists():
+        tmp_extract = Path(tempfile.mkdtemp(prefix=f".{item_id}.", dir=str(dest_parent)))
+        try:
+            subprocess.run(
+                ["tar", "--zstd", "-xf", str(archive_path), "-C", str(tmp_extract)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            extracted = tmp_extract / item_id
+            if not extracted.is_dir():
+                raise RuntimeError(f"archive {archive_path} missing {item_id}/ directory")
+            os.chmod(extracted, 0o700)
+            os.replace(extracted, dest_dir)
+        finally:
+            shutil.rmtree(tmp_extract, ignore_errors=True)
+
+    store_state = state_home / "ryoku" / "store"
+    receipt_dst = store_state / category / f"{item_id}.json"
+    receipt_dst.parent.mkdir(parents=True, exist_ok=True)
+    if not receipt_dst.exists():
+        shutil.copyfile(receipt_src, receipt_dst)
+        os.chmod(receipt_dst, 0o644)
+
+    view_rel = compute_view_path(spec["view_root"], item_id, receipt)
+    ensure_product_view(store_state, dest_dir, view_rel, receipt)
+
+    row = {
+        "id": item_id,
+        "version": str(receipt["version"]),
+        **spec["extra_row"],
+        "view": view_rel,
+    }
+    merge_index_row(store_state / spec["index_file"], row)
+
+
+def main() -> int:
+    force = "--force" in sys.argv[1:]
+    share_dir = Path(os.environ.get("TSUKUYOMI_SUBSHELLS_SHARE", str(SUBSHELLS_SHARE)))
+    if not share_dir.is_dir():
+        return 0
+
+    data_home = xdg_dir("XDG_DATA_HOME", ".local/share")
+    state_home = xdg_dir("XDG_STATE_HOME", ".local/state")
+    stamp = state_home / "tsukuyomi" / STAMP_NAME
+    if stamp.exists() and not force:
+        return 0
+
+    for spec in BUNDLED_ITEMS:
+        seed_item(spec, data_home, state_home, share_dir)
+
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text("gokko-barstyle=0.3.6\ngokko-launcher=1.0.1\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
