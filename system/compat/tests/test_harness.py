@@ -57,6 +57,13 @@ class HarnessCliTests(unittest.TestCase):
         self.assertEqual(self.mod.parse_sha256sums(content, "Const Harness-0.0.3-x64.pacman"), digest)
         self.assertIsNone(self.mod.parse_sha256sums(content, "missing.pacman"))
 
+    def test_pacman_x64_asset_regex(self):
+        self.assertIsNotNone(self.mod.PACMAN_X64_RE.search("Const.Harness-0.0.3-x64.pacman"))
+        self.assertIsNotNone(self.mod.PACMAN_X64_RE.search("Const Harness-0.0.3-x86_64.pacman"))
+        self.assertIsNotNone(self.mod.PACMAN_X64_RE.search("const-harness_0.0.3_amd64-1.pacman"))
+        self.assertIsNone(self.mod.PACMAN_X64_RE.search("Const.Harness-0.0.3-arm64.pacman"))
+        self.assertIsNone(self.mod.PACMAN_X64_RE.search("Const.Harness-0.0.3-x86_64.AppImage"))
+
     def test_build_launch_args_includes_keyring_and_vm_guard(self):
         with mock.patch.dict(os.environ, {"TSUKUYOMI_SOFTWARE_RENDERER": "0", "TSUKUYOMI_VM": "0"}, clear=False):
             args = self.mod.build_launch_args("/opt/Const Harness/const-harness", [])

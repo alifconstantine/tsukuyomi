@@ -47,7 +47,7 @@ ALLOWED_DOWNLOAD_HOSTS = {
 SEMVER_RE = re.compile(r"^(\d{1,9})\.(\d{1,9})\.(\d{1,9})")
 TAG_VER_RE = re.compile(r"^harness-v\.?(\d{1,9}\.\d{1,9}\.\d{1,9})$")
 SHA256_HEX_RE = re.compile(r"^[a-f0-9]{64}$", re.IGNORECASE)
-PACMAN_X64_RE = re.compile(r"[-._](?:x64|x86_64|amd64)[.-].*\.pacman$", re.IGNORECASE)
+PACMAN_X64_RE = re.compile(r"[-._](?:x64|x86_64|amd64)(?:[.-].*)?\.pacman$", re.IGNORECASE)
 
 
 def xdg_dir(env_key: str, fallback: str) -> Path:
