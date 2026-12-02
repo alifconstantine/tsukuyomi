@@ -64,10 +64,13 @@ run_graphical() {
       -o colors.background=060607 \
       -o colors.foreground=eae2d5 \
       -f "JetBrainsMono Nerd Font:size=$pt" \
-      -e /usr/local/bin/tsukuyomi-tui >"$log" 2>&1
+      -e /usr/local/bin/tsukuyomi-tui >>"$log" 2>&1
 }
 
 run_console() {
+  if command -v plymouth >/dev/null 2>&1 && plymouth --ping >/dev/null 2>&1; then
+    plymouth quit >/dev/null 2>&1 || true
+  fi
   echo "tsukuyomi: starting TUI installer on console VT." >&2
   TSUKUYOMI_SESSION=console /usr/local/bin/tsukuyomi-tui
 }
@@ -90,21 +93,24 @@ if ! command -v tsukuyomi-tui >/dev/null 2>&1; then
 fi
 
 rm -f /run/tsukuyomi-exit-action
-wait_for_kms || echo "tsukuyomi: no KMS connector detected; falling back to console VT." >>"$log"
-
-tries=0
-while true; do
-  if run_graphical; then
-    break
-  fi
-  tries=$((tries + 1))
-  if ((tries >= 3)); then
-    echo "tsukuyomi: graphical kiosk failed after 3 attempts; falling back to VT (see $log)." >&2
-    run_console
-    break
-  fi
-  sleep 1
-done
+if ! wait_for_kms; then
+  echo "tsukuyomi: no KMS connector detected; falling back to console VT." >>"$log"
+  run_console
+else
+  tries=0
+  while true; do
+    if run_graphical; then
+      break
+    fi
+    tries=$((tries + 1))
+    if ((tries >= 3)); then
+      echo "tsukuyomi: graphical kiosk failed after 3 attempts; falling back to VT (see $log)." >&2
+      run_console
+      break
+    fi
+    sleep 1
+  done
+fi
 
 exit_action=""
 if [[ -r /run/tsukuyomi-exit-action ]]; then
