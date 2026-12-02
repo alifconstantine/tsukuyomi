@@ -146,8 +146,8 @@ fi
 
 if [[ -f "$CONFIG_DIR/config.jsonc" ]]; then
   run_preset "$CONFIG_DIR/config.jsonc" "${extra_args[@]}"
-elif [[ -f "$SYSTEM_DIR/config-tsukuyomi.jsonc" ]]; then
-  run_preset "$SYSTEM_DIR/config-tsukuyomi.jsonc" "${extra_args[@]}"
+elif [[ -f "$SYSTEM_DIR/config-arch.jsonc" ]]; then
+  run_preset "$SYSTEM_DIR/config-arch.jsonc" "${extra_args[@]}"
 else
   exec fastfetch "${extra_args[@]}"
 fi
