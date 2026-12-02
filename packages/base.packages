@@ -24,7 +24,7 @@ libdrm
 fastfetch
 imagemagick
 networkmanager
-iwd
+nftables
 iw
 wpa_supplicant
 wireless-regdb
@@ -39,7 +39,6 @@ rtkit
 power-profiles-daemon
 sudo
 git
-vim
 neovim
 nano
 less
@@ -63,10 +62,8 @@ cachyos-v4-mirrorlist
 cachyos-hooks
 cachyos-settings
 paru
-yay
 
 # Daily-driver CLI & diagnostic tools
-htop
 btop
 ripgrep
 fd
@@ -89,7 +86,6 @@ bind
 openssh
 rsync
 rclone
-github-cli
 wl-clipboard
 
 # Windows & Android compatibility runtime (WinBridge + DroidBridge)
@@ -100,14 +96,11 @@ winetricks
 umu-launcher
 dxvk-mingw-git
 vkd3d-proton-mingw-git
-vkd3d
-lib32-vkd3d
 lib32-pipewire
 lib32-libpulse
 lib32-gnutls
 bubblewrap
 icoutils
-innoextract
 python-pefile
 cabextract
 ttf-liberation
@@ -123,7 +116,6 @@ android-tools
 lzip
 gamescope
 python-pyclip
-wl-clip-persist
 acl
 xdg-utils
 desktop-file-utils
