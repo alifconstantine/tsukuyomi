@@ -2,14 +2,17 @@
 # Target Limine bootloader + UKI initramfs + Snapper snapshots.
 
 tsukuyomi_root_cmdline() {
-  local root_uuid
+  local root_uuid extra=""
+  if [[ " ${TSUKUYOMI_HW_SECTIONS:-} " == *" nvidia "* ]]; then
+    extra=" nvidia_drm.modeset=1"
+  fi
   if [[ ${TSUKUYOMI_ENCRYPT:-0} == 1 ]]; then
     local luks_uuid
     luks_uuid=$(dev_uuid "$LUKS_PART") || die "could not read LUKS UUID"
-    printf 'cryptdevice=UUID=%s:root root=/dev/mapper/root rootflags=subvol=@ rw\n' "$luks_uuid"
+    printf 'cryptdevice=UUID=%s:root:allow-discards root=/dev/mapper/root rootflags=subvol=@ rw%s\n' "$luks_uuid" "$extra"
   else
     root_uuid=$(dev_uuid "$ROOT_DEV") || die "could not read root UUID"
-    printf 'root=UUID=%s rootflags=subvol=@ rw\n' "$root_uuid"
+    printf 'root=UUID=%s rootflags=subvol=@ rw%s\n' "$root_uuid" "$extra"
   fi
 }
 
@@ -115,6 +118,13 @@ tsukuyomi_bootloader() {
     run arch-chroot /mnt mkdir -p /.snapshots
     run arch-chroot /mnt mount /.snapshots
     run arch-chroot /mnt chmod 750 /.snapshots
+    if [[ -f /mnt/etc/limine-snapper-sync.conf ]]; then
+      if grep -q '^EXCLUDE_SNAPSHOT_ENTRIES=' /mnt/etc/limine-snapper-sync.conf; then
+        run sed -i 's|^EXCLUDE_SNAPSHOT_ENTRIES=.*|EXCLUDE_SNAPSHOT_ENTRIES="*fallback, Windows*, windows*"|' /mnt/etc/limine-snapper-sync.conf
+      else
+        run_sh 'printf "\nEXCLUDE_SNAPSHOT_ENTRIES=\"*fallback, Windows*, windows*\"\n" >> /mnt/etc/limine-snapper-sync.conf'
+      fi
+    fi
     chroot_has limine-snapper-sync && run arch-chroot /mnt systemctl enable limine-snapper-sync.service
     run arch-chroot /mnt systemctl enable snapper-cleanup.timer || true
     tsukuyomi_limine_repoint_default /mnt/boot/limine.conf

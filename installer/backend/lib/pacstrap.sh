@@ -111,6 +111,8 @@ tsukuyomi_packages_prepare() {
   local -a hw_sections
   sections=$(tsukuyomi_detect_hw_sections) || return 1
   mapfile -t hw_sections <<<"$sections"
+  TSUKUYOMI_HW_SECTIONS="${hw_sections[*]}"
+  export TSUKUYOMI_HW_SECTIONS
   local manifest
   for manifest in base.packages hardware.packages; do
     [[ -r "$pkg_dir/$manifest" ]] || die "missing package list: %s" "$pkg_dir/$manifest"

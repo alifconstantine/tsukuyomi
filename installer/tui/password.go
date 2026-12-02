@@ -9,9 +9,10 @@ import (
 )
 
 const (
-	cryptAlphabet = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-	cryptSaltLen  = 16
-	cryptRounds   = 5000
+	cryptAlphabet      = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	cryptSaltLen       = 16
+	cryptDefaultRounds = 5000
+	cryptHashRounds    = 100000
 )
 
 func hashPassword(pw string) (string, error) {
@@ -19,7 +20,7 @@ func hashPassword(pw string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return sha512Crypt(pw, salt), nil
+	return sha512CryptRounds(pw, salt, cryptHashRounds), nil
 }
 
 func cryptSalt() (string, error) {
@@ -33,8 +34,15 @@ func cryptSalt() (string, error) {
 	return string(b), nil
 }
 
-// sha512Crypt implements Ulrich Drepper's SHA-512 crypt ($6$) specification.
+// sha512Crypt implements Ulrich Drepper's SHA-512 crypt ($6$) specification (5000 rounds).
 func sha512Crypt(pw, salt string) string {
+	return sha512CryptRounds(pw, salt, cryptDefaultRounds)
+}
+
+func sha512CryptRounds(pw, salt string, rounds int) string {
+	if rounds < 1000 {
+		rounds = 1000
+	}
 	key := []byte(pw)
 	if len(salt) > cryptSaltLen {
 		salt = salt[:cryptSaltLen]
@@ -61,7 +69,7 @@ func sha512Crypt(pw, salt string) string {
 	sq := cryptSeq(sumRepeat(s, 16+int(a[0])), len(s))
 
 	cur := a
-	for i := range cryptRounds {
+	for i := range rounds {
 		c := sha512.New()
 		if i%2 != 0 {
 			c.Write(p)
@@ -80,6 +88,9 @@ func sha512Crypt(pw, salt string) string {
 			c.Write(p)
 		}
 		cur = c.Sum(cur[:0:sha512.Size])
+	}
+	if rounds != cryptDefaultRounds {
+		return fmt.Sprintf("$6$rounds=%d$%s$%s", rounds, salt, cryptEncode(cur))
 	}
 	return "$6$" + salt + "$" + cryptEncode(cur)
 }

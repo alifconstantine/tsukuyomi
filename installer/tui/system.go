@@ -226,6 +226,37 @@ func listTimezones() []string {
 	return out
 }
 
+func isJSONTruthy(v any) bool {
+	switch x := v.(type) {
+	case bool:
+		return x
+	case float64:
+		return x != 0
+	case string:
+		return x == "1" || strings.EqualFold(x, "true")
+	default:
+		return false
+	}
+}
+
+func liveBootDiskName() string {
+	srcOut, err := exec.Command("findmnt", "-no", "SOURCE", "/run/archiso/bootmnt").Output()
+	if err != nil {
+		return ""
+	}
+	src := strings.TrimSpace(string(srcOut))
+	if src == "" {
+		return ""
+	}
+	pkOut, err := exec.Command("lsblk", "-no", "pkname", src).Output()
+	if err == nil {
+		if pk := strings.TrimSpace(string(pkOut)); pk != "" {
+			return pk
+		}
+	}
+	return strings.TrimPrefix(src, "/dev/")
+}
+
 func listDisks(dryRun bool) []diskInfo {
 	if dryRun {
 		return []diskInfo{
@@ -233,7 +264,8 @@ func listDisks(dryRun bool) []diskInfo {
 			{Path: "/dev/nvme0n1", Size: "512G", Model: "NVMe SSD (dry-run)", Tran: "nvme"},
 		}
 	}
-	out, err := exec.Command("lsblk", "-J", "-d", "-o", "NAME,PATH,SIZE,TYPE,MODEL,TRAN,RM").Output()
+	liveDisk := liveBootDiskName()
+	out, err := exec.Command("lsblk", "-J", "-d", "-o", "NAME,PATH,SIZE,TYPE,MODEL,TRAN,RM,RO").Output()
 	if err != nil {
 		return nil
 	}
@@ -246,6 +278,7 @@ func listDisks(dryRun bool) []diskInfo {
 			Model string `json:"model"`
 			Tran  string `json:"tran"`
 			RM    any    `json:"rm"`
+			RO    any    `json:"ro"`
 		} `json:"blockdevices"`
 	}
 	if err := json.Unmarshal(out, &parsed); err != nil {
@@ -253,7 +286,10 @@ func listDisks(dryRun bool) []diskInfo {
 	}
 	var disks []diskInfo
 	for _, d := range parsed.Blockdevices {
-		if d.Type != "disk" || strings.HasPrefix(d.Name, "loop") || strings.HasPrefix(d.Name, "zram") {
+		if d.Type != "disk" || strings.HasPrefix(d.Name, "loop") || strings.HasPrefix(d.Name, "zram") || isJSONTruthy(d.RO) {
+			continue
+		}
+		if liveDisk != "" && d.Name == liveDisk {
 			continue
 		}
 		path := d.Path
@@ -343,35 +379,73 @@ func scanWifi() ([]wifiNet, string) {
 }
 
 func connectWifi(ssid, pass string) error {
-	args := []string{"device", "wifi", "connect", ssid}
-	if pass != "" {
-		args = append(args, "password", pass)
+	if ssid == "" || len(ssid) > 32 || strings.ContainsAny(ssid, "\x00\r\n") {
+		return fmt.Errorf("invalid Wi-Fi SSID")
 	}
-	out, err := exec.Command("nmcli", args...).CombinedOutput()
+	if strings.ContainsAny(pass, "\x00\r\n") {
+		return fmt.Errorf("invalid Wi-Fi passphrase")
+	}
+	conName := "tsukuyomi-wifi-setup"
+	_ = exec.Command("nmcli", "connection", "delete", "id", conName).Run()
+	addArgs := []string{"--", "connection", "add", "type", "wifi", "con-name", conName, "ifname", "*", "ssid", ssid}
+	if pass != "" {
+		addArgs = append(addArgs, "wifi-sec.key-mgmt", "wpa-psk")
+	}
+	if out, err := exec.Command("nmcli", addArgs...).CombinedOutput(); err != nil {
+		return fmt.Errorf("%s: %s", err, strings.TrimSpace(string(out)))
+	}
+	upArgs := []string{"--wait", "25", "connection", "up", "id", conName}
+	if pass != "" {
+		f, err := os.CreateTemp("", "tsukuyomi-nmcli-*")
+		if err != nil {
+			return err
+		}
+		tmpPath := f.Name()
+		defer os.Remove(tmpPath)
+		if err := f.Chmod(0o600); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if _, err := f.WriteString("802-11-wireless-security.psk:" + pass + "\n"); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+		upArgs = append(upArgs, "passwd-file", tmpPath)
+	}
+	out, err := exec.Command("nmcli", upArgs...).CombinedOutput()
 	if err != nil {
+		_ = exec.Command("nmcli", "connection", "delete", "id", conName).Run()
 		return fmt.Errorf("%s: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
-func resolveBackendScript() string {
-	candidates := []string{
-		os.Getenv("TSUKUYOMI_BACKEND"),
+func resolveBackendScript(dryRun bool) string {
+	var candidates []string
+	if dryRun {
+		candidates = append(candidates, os.Getenv("TSUKUYOMI_BACKEND"))
+	}
+	candidates = append(candidates,
 		"/usr/local/lib/tsukuyomi/backend/tsukuyomi-install",
 		"/usr/local/bin/tsukuyomi-install",
-	}
-	if exe, err := os.Executable(); err == nil {
-		dir := filepath.Dir(exe)
-		candidates = append(candidates,
-			filepath.Join(dir, "../backend/tsukuyomi-install"),
-			filepath.Join(dir, "tsukuyomi/installer/backend/tsukuyomi-install"),
-		)
-	}
-	if cwd, err := os.Getwd(); err == nil {
-		candidates = append(candidates,
-			filepath.Join(cwd, "../backend/tsukuyomi-install"),
-			filepath.Join(cwd, "tsukuyomi/installer/backend/tsukuyomi-install"),
-		)
+	)
+	if dryRun {
+		if exe, err := os.Executable(); err == nil {
+			dir := filepath.Dir(exe)
+			candidates = append(candidates,
+				filepath.Join(dir, "../backend/tsukuyomi-install"),
+				filepath.Join(dir, "tsukuyomi/installer/backend/tsukuyomi-install"),
+			)
+		}
+		if cwd, err := os.Getwd(); err == nil {
+			candidates = append(candidates,
+				filepath.Join(cwd, "../backend/tsukuyomi-install"),
+				filepath.Join(cwd, "tsukuyomi/installer/backend/tsukuyomi-install"),
+			)
+		}
 	}
 	for _, c := range candidates {
 		if c == "" {
@@ -381,7 +455,7 @@ func resolveBackendScript() string {
 			return c
 		}
 	}
-	return "tsukuyomi-install"
+	return "/usr/local/lib/tsukuyomi/backend/tsukuyomi-install"
 }
 
 func buildInstallEnv(m model) []string {
@@ -408,9 +482,7 @@ func buildInstallEnv(m model) []string {
 		"TSUKUYOMI_HOSTNAME":         strings.TrimSpace(m.hostname),
 		"TSUKUYOMI_USERNAME":         strings.TrimSpace(m.username),
 		"TSUKUYOMI_FULLNAME":         strings.TrimSpace(m.fullname),
-		"TSUKUYOMI_PASSWORD_HASH":    m.passwordHash,
 		"TSUKUYOMI_ENCRYPT":          encrypt,
-		"TSUKUYOMI_LUKS_PASSPHRASE":  m.luksPass,
 		"TSUKUYOMI_SWAP_GIB":         swap,
 		"TSUKUYOMI_SUBVOL_SNAPSHOTS": snaps,
 	}
@@ -437,10 +509,22 @@ func buildInstallEnv(m model) []string {
 }
 
 func startInstall(m model) (*installStream, tea.Cmd) {
-	backend := resolveBackendScript()
+	backend := resolveBackendScript(m.dryRun)
 	cmd := exec.Command(backend)
-	cmd.Env = buildInstallEnv(m)
+	env := buildInstallEnv(m)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	sr, sw, pipeErr := os.Pipe()
+	if pipeErr == nil {
+		cmd.ExtraFiles = []*os.File{sr}
+		env = append(env, "TSUKUYOMI_SECRETS_FD=3")
+	} else {
+		env = append(env,
+			"TSUKUYOMI_PASSWORD_HASH="+m.passwordHash,
+			"TSUKUYOMI_LUKS_PASSPHRASE="+m.luksPass,
+		)
+	}
+	cmd.Env = env
 
 	pr, pw := io.Pipe()
 	cmd.Stdout = pw
@@ -453,11 +537,28 @@ func startInstall(m model) (*installStream, tea.Cmd) {
 	}
 
 	if err := cmd.Start(); err != nil {
+		if sr != nil {
+			_ = sr.Close()
+		}
+		if sw != nil {
+			_ = sw.Close()
+		}
 		_ = pw.Close()
 		_ = pr.Close()
 		s.done <- err
 		close(s.lines)
 		return s, s.wait()
+	}
+	if sr != nil {
+		_ = sr.Close()
+	}
+	if sw != nil {
+		pwHash := m.passwordHash
+		luksPass := m.luksPass
+		go func() {
+			defer sw.Close()
+			_, _ = io.WriteString(sw, "TSUKUYOMI_PASSWORD_HASH="+pwHash+"\nTSUKUYOMI_LUKS_PASSPHRASE="+luksPass+"\n")
+		}()
 	}
 
 	go func() {
@@ -496,7 +597,14 @@ func (s *installStream) kill() {
 		return
 	}
 	s.closed = true
-	_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGTERM)
-	time.Sleep(150 * time.Millisecond)
-	_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL)
+	pid := s.cmd.Process.Pid
+	_ = syscall.Kill(-pid, syscall.SIGTERM)
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(-pid, 0); err != nil {
+			return
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
 }

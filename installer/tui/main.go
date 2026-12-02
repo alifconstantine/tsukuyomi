@@ -243,7 +243,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.stageTime = msg.now.Sub(m.stageStart).Truncate(time.Second)
 		m.cacheBytes = msg.bytes
-		return m, installTick(m.istream, !m.dryRun && installStages[m.stageIdx].id == "pacstrap")
+		isPacstrap := m.stageIdx >= 0 && m.stageIdx < len(installStages) && installStages[m.stageIdx].id == "pacstrap"
+		return m, installTick(m.istream, !m.dryRun && isPacstrap)
 	case installLineMsg:
 		line := string(msg)
 		if strings.HasPrefix(line, "@@TSUKUYOMI_STEP ") {
@@ -438,6 +439,7 @@ func (m model) keyNetwork(k string) (tea.Model, tea.Cmd) {
 				m.wifiPrompt = false
 				m.wifiPass = ""
 				m.wifiNets, m.wifiNotice = scanWifi()
+				m.wifiCursor = clampCursor(m.wifiCursor, len(m.wifiNets))
 				m.sys = probeSystem()
 			}
 		case "backspace":
@@ -452,6 +454,7 @@ func (m model) keyNetwork(k string) (tea.Model, tea.Cmd) {
 		m.state = stepTimezone
 	case "r":
 		m.wifiNets, m.wifiNotice = scanWifi()
+		m.wifiCursor = clampCursor(m.wifiCursor, len(m.wifiNets))
 		m.sys = probeSystem()
 	case "up", "k":
 		if m.wifiCursor > 0 {
@@ -463,12 +466,14 @@ func (m model) keyNetwork(k string) (tea.Model, tea.Cmd) {
 		}
 	case "c":
 		if len(m.wifiNets) > 0 {
+			m.wifiCursor = clampCursor(m.wifiCursor, len(m.wifiNets))
 			net := m.wifiNets[m.wifiCursor]
 			if net.Security == "Open" {
 				if err := connectWifi(net.SSID, ""); err != nil {
 					m.errMsg = err.Error()
 				} else {
 					m.wifiNets, m.wifiNotice = scanWifi()
+					m.wifiCursor = clampCursor(m.wifiCursor, len(m.wifiNets))
 					m.sys = probeSystem()
 				}
 			} else {
@@ -481,6 +486,16 @@ func (m model) keyNetwork(k string) (tea.Model, tea.Cmd) {
 		m.state = stepBrowser
 	}
 	return m, nil
+}
+
+func clampCursor(idx, length int) int {
+	if length <= 0 || idx < 0 {
+		return 0
+	}
+	if idx >= length {
+		return length - 1
+	}
+	return idx
 }
 
 func (m model) keyBrowser(k string) (tea.Model, tea.Cmd) {
@@ -1169,7 +1184,7 @@ func (m model) viewDisk() string {
 
 	lines := []string{
 		boldFg(cCrimson, "Target Disk & Storage Layout"),
-		fg(cMuted, "GPT (1G Limine ESP + Btrfs) · Tab moves fields · Space toggles"),
+		fg(cMuted, "GPT (2G Limine ESP + Btrfs) · Tab moves fields · Space toggles"),
 		"",
 		focusLabel(m.diskFocus == 0, "Target Disk:"),
 		diskList,
@@ -1219,7 +1234,7 @@ func (m model) viewReview() string {
 		kv("Timezone", m.selectedTimezone()),
 		kv("Web Browser", m.selectedBrowser().label+" ("+m.selectedBrowserPkg()+")"),
 		kv("Flatpak + Flathub", m.flatpakSelection()),
-		kv("Target Disk", m.selectedDiskPath()+" (GPT: 1G Limine ESP + Btrfs)"),
+		kv("Target Disk", m.selectedDiskPath()+" (GPT: 2G Limine ESP + Btrfs)"),
 		kv("Encryption", encStr),
 		kv("Snapshots / Swap", fmt.Sprintf("%s · %d GiB swapfile", snapStr, swapChoices[m.swapIdx])),
 		kv("Host / User", fmt.Sprintf("%s · %s", m.hostname, m.username)),
@@ -1244,7 +1259,7 @@ func (m model) viewInstall(availW, availH int) string {
 		}
 	}
 	status := "Stage time " + m.stageTime.String()
-	if m.cacheBytes > 0 && installStages[m.stageIdx].id == "pacstrap" {
+	if m.cacheBytes > 0 && m.stageIdx >= 0 && m.stageIdx < len(installStages) && installStages[m.stageIdx].id == "pacstrap" {
 		status += fmt.Sprintf(" · %.0f MiB in download cache", float64(m.cacheBytes)/(1<<20))
 	}
 	var notice string

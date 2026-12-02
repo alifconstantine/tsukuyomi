@@ -24,7 +24,7 @@ func TestHashPasswordFormat(t *testing.T) {
 	if err != nil {
 		t.Fatalf("hashPassword failed: %v", err)
 	}
-	if !strings.HasPrefix(h, "$6$") || len(h) != 106 {
+	if !strings.HasPrefix(h, "$6$rounds=100000$") || len(h) != 120 {
 		t.Fatalf("unexpected hash format: %q (len=%d)", h, len(h))
 	}
 }
@@ -100,8 +100,24 @@ func TestDryRunBackendScript(t *testing.T) {
 	m.passwordHash = hash
 
 	cmd := exec.Command("../backend/tsukuyomi-install")
-	cmd.Env = buildInstallEnv(m)
+	env := buildInstallEnv(m)
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "TSUKUYOMI_PASSWORD_HASH=") || strings.HasPrefix(entry, "TSUKUYOMI_LUKS_PASSPHRASE=") {
+			t.Fatalf("secrets must not be placed in buildInstallEnv: %s", entry)
+		}
+	}
+	sr, sw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.ExtraFiles = []*os.File{sr}
+	cmd.Env = append(env, "TSUKUYOMI_SECRETS_FD=3")
+	go func() {
+		defer sw.Close()
+		_, _ = sw.WriteString("TSUKUYOMI_PASSWORD_HASH=" + m.passwordHash + "\nTSUKUYOMI_LUKS_PASSPHRASE=\n")
+	}()
 	out, err := cmd.CombinedOutput()
+	_ = sr.Close()
 	if err != nil {
 		t.Fatalf("dry-run backend failed: %v\n%s", err, string(out))
 	}
