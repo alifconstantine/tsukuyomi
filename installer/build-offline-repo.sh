@@ -35,7 +35,7 @@ online="$work/pacman.conf"
 sed "s|/etc/pacman.d/mirrorlist|$root_dir/archiso/airootfs/etc/pacman.d/mirrorlist|g" \
   "$root_dir/archiso/pacman.conf" >"$online"
 tsukuyomi_add_file_repo tsukuyomi-local "$custom" >>"$online"
-pac=(fakeroot pacman --noconfirm --disable-sandbox --config "$online" --dbpath "$work/db" --gpgdir "$keyring")
+pac=(fakeroot pacman --noconfirm --disable-sandbox --disable-download-timeout --config "$online" --dbpath "$work/db" --gpgdir "$keyring")
 "${pac[@]}" -Sy
 
 browsers=(none brave-bin firefox zen-browser-bin chromium)
@@ -74,10 +74,18 @@ done <"$work/resolved"
 log "downloading or reusing %d official packages" "${#downloads[@]}"
 # Dependencies were resolved above for each supported selection. Download their union
 # exactly as selected, including packages that need not coexist on an installed system.
-if ! "${pac[@]}" --cachedir "$cache" -Swdd "${downloads[@]}"; then
-  log "download failed; retrying once with the archives already cached"
-  "${pac[@]}" --cachedir "$cache" -Swdd "${downloads[@]}"
-fi
+download_ok=false
+for attempt in 1 2 3 4; do
+  if "${pac[@]}" --cachedir "$cache" -Swdd "${downloads[@]}"; then
+    download_ok=true
+    break
+  fi
+  if (( attempt < 4 )); then
+    log "download attempt %d/4 failed; retrying in 5s using already cached archives" "$attempt"
+    sleep 5
+  fi
+done
+[[ $download_ok == true ]] || die "failed to download offline repository packages after 4 attempts"
 while read -r target archive; do
   [[ $target != tsukuyomi-local/* ]] || continue
   src="$cache/$archive"
