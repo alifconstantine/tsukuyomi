@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export RYOKU_WM=hyprland XDG_CURRENT_DESKTOP=Hyprland
+export GTK_A11Y="${GTK_A11Y:-atspi}"
+export QT_ACCESSIBILITY="${QT_ACCESSIBILITY:-1}"
+export ACCESSIBILITY_ENABLED="${ACCESSIBILITY_ENABLED:-1}"
 if [[ -z ${TSUKUYOMI_SOFTWARE_RENDERER:-} ]]; then
     if [[ ${LIBGL_ALWAYS_SOFTWARE:-0} == 1 ]]; then
         export TSUKUYOMI_SOFTWARE_RENDERER=1

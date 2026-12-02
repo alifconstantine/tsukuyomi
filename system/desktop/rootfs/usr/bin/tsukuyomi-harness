@@ -1,0 +1,734 @@
+#!/usr/bin/env python3
+"""Tsukuyomi OS native Const Harness lifecycle, summon, and Hub bridge CLI."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+RELEASES_REPO = "alifconstantine/const-harness-release"
+UPDATE_FEED_URL = "https://harness.const.web.id/api/app-updates?os=linux&arch=x64"
+GITHUB_RELEASES_URL = f"https://api.github.com/repos/{RELEASES_REPO}/releases?per_page=30"
+PKG_HELPER = "/usr/lib/tsukuyomi/harness-pkg-helper"
+
+ALLOWED_PKGNAMES = (
+    "const-harness",
+    "const-harness-desktop",
+    "harness-desktop",
+    "@const-harness-desktop",
+)
+
+BINARY_CANDIDATES = (
+    "/opt/Const Harness/const-harness",
+    "/usr/bin/const-harness",
+    "/opt/Const Harness/const-harness-desktop",
+    "/usr/bin/const-harness-desktop",
+)
+
+ALLOWED_DOWNLOAD_HOSTS = {
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "harness.const.web.id",
+}
+
+SEMVER_RE = re.compile(r"^(\d{1,9})\.(\d{1,9})\.(\d{1,9})")
+TAG_VER_RE = re.compile(r"^harness-v\.?(\d{1,9}\.\d{1,9}\.\d{1,9})$")
+SHA256_HEX_RE = re.compile(r"^[a-f0-9]{64}$", re.IGNORECASE)
+PACMAN_X64_RE = re.compile(r"[-._](?:x64|x86_64|amd64)[.-].*\.pacman$", re.IGNORECASE)
+
+
+def xdg_dir(env_key: str, fallback: str) -> Path:
+    val = os.environ.get(env_key, "").strip()
+    return Path(val) if val else Path.home() / fallback
+
+
+def tsukuyomi_config_path() -> Path:
+    return xdg_dir("XDG_CONFIG_HOME", ".config") / "tsukuyomi" / "harness.json"
+
+
+def release_cache_path() -> Path:
+    return xdg_dir("XDG_CACHE_HOME", ".cache") / "tsukuyomi" / "harness-release.json"
+
+
+def download_dir() -> Path:
+    return xdg_dir("XDG_CACHE_HOME", ".cache") / "tsukuyomi" / "downloads"
+
+
+def harness_home_dir() -> Path:
+    return Path.home() / ".const" / "harness"
+
+
+def write_json_atomic(path: Path, data: Any, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def read_json(path: Path, default: Any = None) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def parse_semver(raw: str | None) -> tuple[int, int, int] | None:
+    if not raw:
+        return None
+    m = SEMVER_RE.match(raw.strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def compare_versions(a: str | None, b: str | None) -> int:
+    va, vb = parse_semver(a), parse_semver(b)
+    if not va or not vb:
+        return 0
+    return (va > vb) - (va < vb)
+
+
+def detect_installed() -> dict[str, Any]:
+    pkg_name = None
+    version = None
+    for candidate in ALLOWED_PKGNAMES:
+        res = subprocess.run(
+            ["pacman", "-Q", candidate],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0:
+            parts = res.stdout.strip().split()
+            pkg_name = parts[0] if parts else candidate
+            raw_ver = parts[1] if len(parts) > 1 else ""
+            # Strip pacman -pkgrel suffix (e.g. 0.0.3-1 -> 0.0.3)
+            version = raw_ver.split("-", 1)[0] if raw_ver else None
+            break
+
+    bin_path = None
+    for candidate in BINARY_CANDIDATES:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            bin_path = candidate
+            break
+    if not bin_path:
+        found = shutil.which("const-harness") or shutil.which("const-harness-desktop")
+        if found:
+            bin_path = found
+
+    installed = bool(pkg_name or bin_path)
+    return {
+        "installed": installed,
+        "packageName": pkg_name,
+        "version": version,
+        "binaryPath": bin_path,
+    }
+
+
+def load_tsukuyomi_settings() -> dict[str, Any]:
+    data = read_json(tsukuyomi_config_path(), {})
+    if not isinstance(data, dict):
+        data = {}
+    return {"enabled": bool(data.get("enabled", True))}
+
+
+def save_tsukuyomi_settings(settings: dict[str, Any]) -> None:
+    write_json_atomic(tsukuyomi_config_path(), {"enabled": bool(settings.get("enabled", True))}, mode=0o644)
+
+
+def detect_running() -> tuple[bool, str | None]:
+    # Prefer Hyprland client inspection so we can also focus the exact window address.
+    if shutil.which("hyprctl") and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        try:
+            res = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=2)
+            if res.returncode == 0 and res.stdout.strip():
+                clients = json.loads(res.stdout)
+                for client in clients:
+                    cls = str(client.get("class") or client.get("initialClass") or "").lower()
+                    title = str(client.get("title") or "").lower()
+                    if "const-harness" in cls or "const harness" in cls or title == "const harness":
+                        addr = client.get("address")
+                        return True, str(addr) if addr else None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+
+    res = subprocess.run(["pgrep", "-f", "Const Harness|const-harness"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return (res.returncode == 0), None
+
+
+def load_hub_status() -> dict[str, Any]:
+    h_home = harness_home_dir()
+    status = read_json(h_home / "hub-status.json", None)
+    cfg = read_json(h_home / "config.json", None)
+
+    if not isinstance(status, dict):
+        status = {
+            "schemaVersion": 1,
+            "loggedIn": False,
+            "quotas": [],
+            "activeProvider": "const",
+            "activeModel": "",
+            "availableModels": [],
+            "enableComputerUse": False,
+            "enableBrowserUse": False,
+        }
+
+    if isinstance(cfg, dict):
+        if cfg.get("activeProvider"):
+            status["activeProvider"] = str(cfg["activeProvider"])
+        if cfg.get("activeModel"):
+            status["activeModel"] = str(cfg["activeModel"])
+        if "enableComputerUse" in cfg:
+            status["enableComputerUse"] = bool(cfg["enableComputerUse"])
+        if "enableBrowserUse" in cfg:
+            status["enableBrowserUse"] = bool(cfg["enableBrowserUse"])
+
+        # Build fallback model catalog from config.json if hub-status hasn't populated it yet
+        if not status.get("availableModels"):
+            models: list[dict[str, str]] = []
+            seen: set[str] = set()
+            for prov in cfg.get("llmProviders") or []:
+                if not isinstance(prov, dict):
+                    continue
+                pid = "const" if prov.get("id") == "const-router" else str(prov.get("id") or "")
+                pname = str(prov.get("name") or pid)
+                for m in prov.get("models") or []:
+                    if not isinstance(m, dict) or not m.get("id"):
+                        continue
+                    mid = str(m["id"])
+                    key = f"{pid}::{mid}"
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    models.append({
+                        "id": mid,
+                        "name": str(m.get("name") or mid),
+                        "providerId": pid or "const",
+                        "providerName": pname or "Const Router",
+                    })
+            status["availableModels"] = models
+
+    return status
+
+
+def detect_environment() -> dict[str, bool]:
+    keyring_ok = subprocess.run(
+        ["pgrep", "-x", "gnome-keyring-d"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode == 0
+    if not keyring_ok:
+        keyring_ok = subprocess.run(
+            ["pgrep", "-f", "gnome-keyring-daemon"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode == 0
+    atspi_ok = subprocess.run(
+        ["pacman", "-Q", "at-spi2-core"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode == 0
+    wl_clip_ok = bool(shutil.which("wl-copy") and shutil.which("wl-paste"))
+    return {
+        "keyringActive": keyring_ok,
+        "atspiInstalled": atspi_ok,
+        "wlClipboardInstalled": wl_clip_ok,
+    }
+
+
+def is_allowed_download_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_DOWNLOAD_HOSTS:
+        return False
+    if host == "github.com":
+        return parsed.path.startswith(f"/{RELEASES_REPO}/releases/download/")
+    if host == "harness.const.web.id":
+        return parsed.path == "/api/app-updates/download"
+    return True
+
+
+def http_get_json(url: str, timeout: int = 15) -> Any:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "tsukuyomi-harness/1.0",
+            "Accept": "application/vnd.github+json, application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def http_get_text(url: str, timeout: int = 15) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": "tsukuyomi-harness/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def parse_sha256sums(text: str, filename: str) -> str | None:
+    for line in text.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and SHA256_HEX_RE.match(parts[0]):
+            name = parts[1].strip().lstrip("*")
+            if name == filename or os.path.basename(name) == filename:
+                return parts[0].lower()
+    return None
+
+
+def fetch_latest_pacman_release() -> dict[str, Any] | None:
+    # 1. Try Const Harness official update feed first (if it returns a .pacman asset).
+    try:
+        feed = http_get_json(UPDATE_FEED_URL, timeout=12)
+        rel = feed.get("release") if isinstance(feed, dict) else None
+        asset = rel.get("asset") if isinstance(rel, dict) else None
+        if (
+            isinstance(rel, dict)
+            and isinstance(asset, dict)
+            and str(asset.get("name", "")).lower().endswith(".pacman")
+            and is_allowed_download_url(str(asset.get("url", "")))
+        ):
+            sha = asset.get("sha256")
+            return {
+                "version": str(rel["version"]),
+                "tag": str(rel["tag"]),
+                "date": str(rel.get("date", "")),
+                "assetName": str(asset["name"]),
+                "assetUrl": str(asset["url"]),
+                "assetSize": int(asset.get("size") or 0),
+                "sha256": str(sha).lower() if isinstance(sha, str) and SHA256_HEX_RE.match(sha) else None,
+                "source": "update-feed",
+                "checkedAt": int(time.time() * 1000),
+            }
+    except (OSError, ValueError, urllib.error.URLError):
+        pass
+
+    # 2. Query GitHub Releases directly to pick the .pacman x64/x86_64 asset.
+    releases = http_get_json(GITHUB_RELEASES_URL, timeout=15)
+    if not isinstance(releases, list):
+        return None
+
+    candidates: list[dict[str, Any]] = []
+    for item in releases:
+        if not isinstance(item, dict) or item.get("draft") or item.get("prerelease"):
+            continue
+        tag = str(item.get("tag_name") or "")
+        m = TAG_VER_RE.match(tag)
+        if not m:
+            continue
+        version = m.group(1)
+        assets = item.get("assets") or []
+        if not isinstance(assets, list):
+            continue
+
+        pacman_asset = None
+        sums_asset = None
+        for entry in assets:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "")
+            url = str(entry.get("browser_download_url") or "")
+            if not is_allowed_download_url(url):
+                continue
+            if re.search(r"sha256sums.*linux", name, re.IGNORECASE):
+                sums_asset = entry
+            if (
+                re.search(r"harness", name, re.IGNORECASE)
+                and not re.search(r"debug|unsigned", name, re.IGNORECASE)
+                and PACMAN_X64_RE.search(name)
+            ):
+                pacman_asset = entry
+
+        if not pacman_asset:
+            continue
+
+        sha = None
+        digest = pacman_asset.get("digest")
+        if isinstance(digest, str) and digest.lower().startswith("sha256:"):
+            raw_hex = digest.split(":", 1)[1].strip()
+            if SHA256_HEX_RE.match(raw_hex):
+                sha = raw_hex.lower()
+        if not sha and sums_asset:
+            try:
+                sums_txt = http_get_text(str(sums_asset["browser_download_url"]), timeout=10)
+                sha = parse_sha256sums(sums_txt, str(pacman_asset["name"]))
+            except (OSError, urllib.error.URLError):
+                pass
+
+        candidates.append({
+            "version": version,
+            "tag": tag,
+            "date": str(item.get("published_at") or ""),
+            "assetName": str(pacman_asset["name"]),
+            "assetUrl": str(pacman_asset["browser_download_url"]),
+            "assetSize": int(pacman_asset.get("size") or 0),
+            "sha256": sha,
+            "source": "github-releases",
+            "checkedAt": int(time.time() * 1000),
+        })
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda c: parse_semver(c["version"]) or (0, 0, 0), reverse=True)
+    return candidates[0]
+
+
+def cmd_status() -> int:
+    inst = detect_installed()
+    settings = load_tsukuyomi_settings()
+    running, _ = detect_running()
+    cached = read_json(release_cache_path(), None)
+    if not isinstance(cached, dict):
+        cached = None
+    update_available = False
+    if inst["installed"] and inst["version"] and cached and cached.get("version"):
+        update_available = compare_versions(cached["version"], inst["version"]) > 0
+
+    payload = {
+        **inst,
+        "enabled": settings["enabled"],
+        "running": running,
+        "latestRelease": cached,
+        "updateAvailable": update_available,
+        "hubStatus": load_hub_status(),
+        "environment": detect_environment(),
+    }
+    print(json.dumps(payload))
+    return 0
+
+
+def cmd_check_update() -> int:
+    try:
+        release = fetch_latest_pacman_release()
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": f"Failed to check releases: {exc}"}))
+        return 1
+
+    if release is None:
+        print(json.dumps({
+            "ok": False,
+            "error": f"No Linux x64 .pacman release asset found in {RELEASES_REPO} yet.",
+        }))
+        return 1
+
+    write_json_atomic(release_cache_path(), release, mode=0o644)
+    inst = detect_installed()
+    update_available = bool(
+        inst["installed"] and inst["version"] and compare_versions(release["version"], inst["version"]) > 0
+    )
+    print(json.dumps({
+        "ok": True,
+        "installed": inst["installed"],
+        "installedVersion": inst["version"],
+        "updateAvailable": update_available,
+        "release": release,
+    }))
+    return 0
+
+
+def download_and_verify(release: dict[str, Any]) -> Path:
+    url = str(release["assetUrl"])
+    if not is_allowed_download_url(url):
+        raise RuntimeError(f"Blocked untrusted download URL: {url}")
+
+    d_dir = download_dir()
+    d_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", str(release.get("assetName") or "const-harness.pacman")).strip("-")
+    if not safe_name.endswith(".pacman"):
+        safe_name += ".pacman"
+    dest = d_dir / safe_name
+    tmp = d_dir / f".{safe_name}.{os.getpid()}.partial"
+
+    req = urllib.request.Request(url, headers={"User-Agent": "tsukuyomi-harness/1.0"})
+    hasher = hashlib.sha256()
+    total = 0
+    expected_size = int(release.get("assetSize") or 0)
+    expected_sha = release.get("sha256")
+
+    try:
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            final_url = resp.geturl()
+            if not is_allowed_download_url(final_url):
+                raise RuntimeError(f"Blocked untrusted redirect destination: {final_url}")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                while True:
+                    chunk = resp.read(131072)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if expected_size > 0 and total > expected_size:
+                        raise RuntimeError("Downloaded file exceeded expected release size.")
+                    hasher.update(chunk)
+                    fh.write(chunk)
+
+        if expected_size > 0 and total != expected_size:
+            raise RuntimeError(f"Size mismatch: got {total} bytes, expected {expected_size}.")
+        actual_sha = hasher.hexdigest().lower()
+        if expected_sha and actual_sha != str(expected_sha).lower():
+            raise RuntimeError(f"SHA-256 verification failed: expected {expected_sha}, got {actual_sha}.")
+
+        os.replace(tmp, dest)
+        return dest
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def cmd_install_or_update(local_file: str | None = None) -> int:
+    downloaded: Path | None = None
+    try:
+        if local_file:
+            pkg_path = Path(local_file).resolve()
+            if not pkg_path.is_file():
+                print(json.dumps({"ok": False, "error": f"Package file not found: {pkg_path}"}))
+                return 1
+        else:
+            release = fetch_latest_pacman_release()
+            if not release:
+                print(json.dumps({
+                    "ok": False,
+                    "error": f"No Linux x64 .pacman release published in {RELEASES_REPO} yet.",
+                }))
+                return 1
+            write_json_atomic(release_cache_path(), release, mode=0o644)
+            downloaded = download_and_verify(release)
+            pkg_path = downloaded
+
+        # Stop running instance cleanly before upgrading package files in place
+        subprocess.run(["pkill", "-x", "const-harness"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        res = subprocess.run(
+            ["pkexec", PKG_HELPER, "install", str(pkg_path)],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or f"pkexec exited with code {res.returncode}").strip()
+            print(json.dumps({"ok": False, "error": err}))
+            return res.returncode
+
+        if not tsukuyomi_config_path().exists():
+            save_tsukuyomi_settings({"enabled": True})
+
+        inst = detect_installed()
+        print(json.dumps({"ok": True, **inst}))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+    finally:
+        if downloaded is not None:
+            try:
+                downloaded.unlink()
+            except OSError:
+                pass
+
+
+def cmd_uninstall() -> int:
+    subprocess.run(["pkill", "-x", "const-harness"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    res = subprocess.run(
+        ["pkexec", PKG_HELPER, "uninstall"],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or f"Uninstall failed (code {res.returncode})").strip()
+        print(json.dumps({"ok": False, "error": err}))
+        return res.returncode
+    print(json.dumps({"ok": True, "installed": False}))
+    return 0
+
+
+def cmd_set_enabled(enabled: bool) -> int:
+    save_tsukuyomi_settings({"enabled": enabled})
+    print(json.dumps({"ok": True, "enabled": enabled}))
+    return 0
+
+
+def build_launch_args(bin_path: str, extra_args: list[str]) -> list[str]:
+    args = [
+        bin_path,
+        "--password-store=gnome-libsecret",
+        "--enable-features=UseOzonePlatform",
+        "--ozone-platform-hint=auto",
+    ]
+    if os.environ.get("TSUKUYOMI_SOFTWARE_RENDERER") == "1" or os.environ.get("TSUKUYOMI_VM") == "1":
+        args.append("--disable-gpu-compositing")
+    args.extend(extra_args)
+    return args
+
+
+def cmd_launch(extra_args: list[str]) -> int:
+    inst = detect_installed()
+    if not inst["installed"] or not inst["binaryPath"]:
+        print(json.dumps({"ok": False, "error": "Const Harness is not installed."}), file=sys.stderr)
+        return 1
+
+    env = os.environ.copy()
+    env.setdefault("GTK_A11Y", "atspi")
+    env.setdefault("QT_ACCESSIBILITY", "1")
+    env.setdefault("ACCESSIBILITY_ENABLED", "1")
+
+    cmd = build_launch_args(inst["binaryPath"], extra_args)
+    subprocess.Popen(
+        cmd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return 0
+
+
+def cmd_summon() -> int:
+    inst = detect_installed()
+    settings = load_tsukuyomi_settings()
+    if not inst["installed"] or not settings["enabled"]:
+        # Intentionally silent no-op when Const Harness is uninstalled or toggled OFF.
+        return 0
+
+    running, address = detect_running()
+    if running and address and shutil.which("hyprctl"):
+        subprocess.run(["hyprctl", "dispatch", "focuswindow", f"address:{address}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return 0
+
+    return cmd_launch([])
+
+
+def cmd_set_model(provider_id: str, model_id: str) -> int:
+    provider = "const" if provider_id.strip() in ("", "const-router") else provider_id.strip()
+    model = model_id.strip()
+    if not model:
+        print(json.dumps({"ok": False, "error": "Model ID is required."}))
+        return 2
+
+    h_home = harness_home_dir()
+    cfg_path = h_home / "config.json"
+    cfg = read_json(cfg_path, {})
+    if not isinstance(cfg, dict):
+        cfg = {}
+    now_ms = int(time.time() * 1000)
+    cfg["activeProvider"] = provider
+    cfg["activeModel"] = model
+    cfg["hubModelUpdatedAt"] = now_ms
+    write_json_atomic(cfg_path, cfg, mode=0o600)
+
+    status_path = h_home / "hub-status.json"
+    if status_path.is_file():
+        snap = read_json(status_path, None)
+        if isinstance(snap, dict):
+            snap["activeProvider"] = provider
+            snap["activeModel"] = model
+            snap["updatedAt"] = now_ms
+            write_json_atomic(status_path, snap, mode=0o600)
+
+    print(json.dumps({"ok": True, "activeProvider": provider, "activeModel": model}))
+    return 0
+
+
+def cmd_set_automation(feature: str, enabled_raw: str) -> int:
+    key_map = {
+        "computer": "enableComputerUse",
+        "browser": "enableBrowserUse",
+    }
+    key = key_map.get(feature.strip().lower())
+    if not key:
+        print(json.dumps({"ok": False, "error": f"Unknown automation feature: {feature}"}))
+        return 2
+    enabled = enabled_raw.strip().lower() in ("1", "true", "yes", "on")
+
+    h_home = harness_home_dir()
+    cfg_path = h_home / "config.json"
+    cfg = read_json(cfg_path, {})
+    if not isinstance(cfg, dict):
+        cfg = {}
+    cfg[key] = enabled
+    write_json_atomic(cfg_path, cfg, mode=0o600)
+
+    status_path = h_home / "hub-status.json"
+    if status_path.is_file():
+        snap = read_json(status_path, None)
+        if isinstance(snap, dict):
+            snap[key] = enabled
+            snap["updatedAt"] = int(time.time() * 1000)
+            write_json_atomic(status_path, snap, mode=0o600)
+
+    print(json.dumps({"ok": True, key: enabled}))
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    cmd = argv[0] if argv else "status"
+    rest = argv[1:]
+    if cmd == "status":
+        return cmd_status()
+    if cmd == "check-update":
+        return cmd_check_update()
+    if cmd in ("install", "update"):
+        local_file = None
+        if len(rest) >= 2 and rest[0] == "--file":
+            local_file = rest[1]
+        return cmd_install_or_update(local_file=local_file)
+    if cmd == "uninstall":
+        return cmd_uninstall()
+    if cmd == "enable":
+        return cmd_set_enabled(True)
+    if cmd == "disable":
+        return cmd_set_enabled(False)
+    if cmd == "launch":
+        return cmd_launch(rest)
+    if cmd == "summon":
+        return cmd_summon()
+    if cmd == "set-model":
+        if len(rest) < 2:
+            print(json.dumps({"ok": False, "error": "Usage: tsukuyomi-harness set-model <provider> <modelId>"}))
+            return 2
+        return cmd_set_model(rest[0], rest[1])
+    if cmd == "set-automation":
+        if len(rest) < 2:
+            print(json.dumps({"ok": False, "error": "Usage: tsukuyomi-harness set-automation <computer|browser> <true|false>"}))
+            return 2
+        return cmd_set_automation(rest[0], rest[1])
+
+    print(
+        "Usage: tsukuyomi-harness {status|check-update|install|update|uninstall|enable|disable|launch|summon|set-model|set-automation}",
+        file=sys.stderr,
+    )
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

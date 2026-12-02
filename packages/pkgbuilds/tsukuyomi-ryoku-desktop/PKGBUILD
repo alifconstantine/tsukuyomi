@@ -1,6 +1,6 @@
 pkgname=tsukuyomi-ryoku-desktop
 pkgver=1.0.9.r6109.g08ff328
-pkgrel=43
+pkgrel=44
 pkgdesc='Tsukuyomi desktop with the Ryoku shell and Hyprland provider'
 arch=('x86_64')
 url='https://github.com/alifconstantine/tsukuyomi-shell'
@@ -9,7 +9,7 @@ _ryoku="1:$pkgver"
 depends=("ryoku-shell=$_ryoku" "ryoku-hub=$_ryoku" "ryoku-blobs=$_ryoku"
          "ryoku=$_ryoku" "ryoku-palette-bridge=$_ryoku" "ryogami=$_ryoku"
          'ryoku-cursors'
-         'hyprland' 'hypridle' 'hyprsunset' 'xorg-xwayland' 'gnome-keyring'
+         'hyprland' 'hypridle' 'hyprsunset' 'xorg-xwayland' 'gnome-keyring' 'libsecret' 'at-spi2-core'
          'xdg-desktop-portal-gtk' 'xdg-desktop-portal-hyprland'
          'dolphin' 'konsole' 'kitty' 'fish' 'starship' 'pavucontrol' 'yazi' 'ryomanager'
          'papirus-icon-theme' 'inter-font' 'ttf-material-symbols-variable' 'gnome-themes-extra'
