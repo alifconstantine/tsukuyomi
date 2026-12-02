@@ -12,9 +12,15 @@ else
 fi
 [[ $session =~ ^[A-Za-z0-9_.-]+$ ]] || exit 2
 
-runtime=${XDG_RUNTIME_DIR:-/tmp}
+uid=$(id -u)
+runtime=${XDG_RUNTIME_DIR:-"/run/user/$uid"}
+if [[ -z $runtime || ! -d $runtime || -L $runtime || ! -O $runtime ]]; then
+    printf 'proof.sh: secure user-owned XDG_RUNTIME_DIR is required\n' >&2
+    exit 1
+fi
 marker="$runtime/qylock.$session.locked"
 expected="$runtime/qylock.$session.expected"
+unlocked="$runtime/qylock.$session.unlocked"
 lock="$runtime/qylock.$session.proof.lock"
 
 exec 8>"$lock"
@@ -26,7 +32,7 @@ read_value() {
 }
 write_value() {
     local path=$1 value=$2 tmp
-    tmp="${path}.$$"
+    tmp=$(umask 077 && mktemp "${path}.XXXXXX")
     (umask 077; printf '%s\n' "$value" >"$tmp")
     mv -f "$tmp" "$path"
 }
@@ -53,11 +59,12 @@ process_holds_proof() {
 
 case "$action" in
     begin)
-        rm -f "$marker"
+        rm -f "$marker" "$unlocked"
         write_value "$expected" "$token"
         ;;
     publish)
         [[ $(read_value "$expected") == "$token" ]] || exit 1
+        rm -f "$unlocked"
         write_value "$marker" "$token"
         ;;
     clear)
@@ -65,12 +72,24 @@ case "$action" in
             rm -f "$marker"
         fi
         ;;
+    unlock)
+        if [[ $(read_value "$expected") == "$token" ]]; then
+            rm -f "$marker"
+            write_value "$unlocked" "$token"
+        fi
+        ;;
+    unlocked)
+        [[ $(read_value "$unlocked") == "$token" ]]
+        ;;
     retire)
         if [[ $(read_value "$marker") == "$token" ]]; then
             rm -f "$marker"
         fi
         if [[ $(read_value "$expected") == "$token" ]]; then
             rm -f "$expected"
+        fi
+        if [[ $(read_value "$unlocked") == "$token" ]]; then
+            rm -f "$unlocked"
         fi
         ;;
     status)
@@ -80,7 +99,7 @@ case "$action" in
         process_holds_proof "$token"
         ;;
     *)
-        printf 'usage: %s <begin|publish|clear|retire> <token> [session-id]\n' "$0" >&2
+        printf 'usage: %s <begin|publish|clear|unlock|unlocked|retire> <token> [session-id]\n' "$0" >&2
         printf '       %s status [session-id]\n' "$0" >&2
         exit 2
         ;;

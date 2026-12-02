@@ -136,6 +136,12 @@ EOF
     systemd-oomd.service
     fstrim.timer
   )
+  if [[ -f /mnt/usr/share/tsukuyomi/nftables.conf ]]; then
+    run install -Dm600 /mnt/usr/share/tsukuyomi/nftables.conf /mnt/etc/nftables.conf
+  fi
+  if [[ -f /mnt/usr/lib/systemd/system/nftables.service || -n ${TSUKUYOMI_DRYRUN:-} ]]; then
+    enable_services+=(nftables.service)
+  fi
   if [[ -f /mnt/usr/lib/systemd/system/ananicy-cpp.service || -n ${TSUKUYOMI_DRYRUN:-} ]]; then
     enable_services+=(ananicy-cpp.service)
   fi
