@@ -14,8 +14,13 @@ if [[ ! -e $qt_palette && -r $qt_config ]] &&
     fi
 fi
 
-if [[ ${TSUKUYOMI_SOFTWARE_RENDERER:-0} == 1 || ${LIBGL_ALWAYS_SOFTWARE:-0} == 1 ]]; then
+if [[ ${TSUKUYOMI_SOFTWARE_RENDERER:-0} == 1 || ${LIBGL_ALWAYS_SOFTWARE:-0} == 1 || ${TSUKUYOMI_VM:-0} == 1 ]]; then
     export TSUKUYOMI_SOFTWARE_RENDERER=1
+    export QSG_RENDER_LOOP="${QSG_RENDER_LOOP:-basic}"
+elif command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt -q --vm 2>/dev/null; then
+    export TSUKUYOMI_VM=1
+    export TSUKUYOMI_SOFTWARE_RENDERER=1
+    export QSG_RENDER_LOOP="${QSG_RENDER_LOOP:-basic}"
 else
     export TSUKUYOMI_SOFTWARE_RENDERER=0
 fi
@@ -30,7 +35,7 @@ if [[ -n ${XDG_RUNTIME_DIR:-} && -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]]; then
             if (match($0, /(^|[[:space:]])Renderer: /)) {
                 seen++
                 device = tolower(substr($0, RSTART + RLENGTH))
-                if (device ~ /^(llvmpipe|softpipe|swrast|software rasterizer)([ (]|$)/)
+                if (device ~ /^(llvmpipe|softpipe|swrast|software rasterizer|virgl|svga3d|virtio)([ (]|$)/)
                     software++
             }
         }
@@ -38,21 +43,35 @@ if [[ -n ${XDG_RUNTIME_DIR:-} && -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]]; then
     ' "$renderer_log"; then
         if printf '1\n' > "$compositor_runtime/tsukuyomi-software-renderer"; then
             export TSUKUYOMI_SOFTWARE_RENDERER=1
+            export QSG_RENDER_LOOP="${QSG_RENDER_LOOP:-basic}"
             hyprctl reload config-only >/dev/null || true
         fi
     fi
 fi
 
-dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY \
-    HYPRLAND_INSTANCE_SIGNATURE XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_ID \
+env_vars=(
+    WAYLAND_DISPLAY DISPLAY
+    HYPRLAND_INSTANCE_SIGNATURE XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_ID
     QT_QPA_PLATFORMTHEME RYOKU_WM TSUKUYOMI_SOFTWARE_RENDERER XDG_DATA_DIRS
+)
+for optional_var in TSUKUYOMI_VM QSG_RENDER_LOOP LIBGL_ALWAYS_SOFTWARE MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER; do
+    if [[ -n ${!optional_var:-} ]]; then
+        env_vars+=("$optional_var")
+    fi
+done
+dbus-update-activation-environment --systemd "${env_vars[@]}"
+
+# Apply HiDPI autoscale before starting the desktop shell so panels enumerate the final output scale.
+if command -v ryoku-monitor >/dev/null 2>&1; then
+    timeout 2 ryoku-monitor autoscale >/dev/null 2>&1 || true
+fi
+
 systemctl --user start ryoku-session.target
 systemctl --user restart xdg-desktop-portal-hyprland.service xdg-desktop-portal-gtk.service xdg-desktop-portal.service || true
 
-# Restore essential session login hooks (HiDPI autoscale, multi-GPU persist,
-# GTK dark default, tinted folder icons, Bluetooth A2DP, nightlight, snapshot notify).
+# Restore essential session login hooks (multi-GPU persist, GTK dark default,
+# tinted folder icons, Bluetooth A2DP, nightlight, snapshot notify).
 (
-    command -v ryoku-monitor >/dev/null 2>&1 && ryoku-monitor autoscale || true
     command -v ryoku-gpu >/dev/null 2>&1 && ryoku-gpu persist || true
     if command -v gsettings >/dev/null 2>&1; then
         cur_scheme=$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null || true)

@@ -133,10 +133,17 @@ EOF
     bluetooth.service
     rtkit-daemon.service
     power-profiles-daemon.service
+    systemd-oomd.service
     fstrim.timer
   )
+  if [[ -f /mnt/usr/lib/systemd/system/ananicy-cpp.service || -n ${TSUKUYOMI_DRYRUN:-} ]]; then
+    enable_services+=(ananicy-cpp.service)
+  fi
   if chroot_has qemu-ga; then
     enable_services+=(qemu-guest-agent.service)
+  fi
+  if [[ -f /mnt/usr/lib/systemd/system/spice-vdagentd.socket ]]; then
+    enable_services+=(spice-vdagentd.socket)
   fi
   if [[ -f /mnt/etc/systemd/system/tsukuyomi-greeter-guard.service || ( -n ${TSUKUYOMI_DRYRUN:-} && -f "$TSUKUYOMI_SHARE/sddm/tsukuyomi-greeter-guard.service" ) ]]; then
     enable_services+=(tsukuyomi-greeter-guard.service)

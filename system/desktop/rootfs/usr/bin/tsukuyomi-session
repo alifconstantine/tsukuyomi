@@ -1,6 +1,26 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export RYOKU_WM=hyprland XDG_CURRENT_DESKTOP=Hyprland
+if [[ -z ${TSUKUYOMI_SOFTWARE_RENDERER:-} ]]; then
+    if [[ ${LIBGL_ALWAYS_SOFTWARE:-0} == 1 ]]; then
+        export TSUKUYOMI_SOFTWARE_RENDERER=1
+        export QSG_RENDER_LOOP="${QSG_RENDER_LOOP:-basic}"
+    elif command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt -q --vm 2>/dev/null; then
+        export TSUKUYOMI_VM=1
+        export TSUKUYOMI_SOFTWARE_RENDERER=1
+        export QSG_RENDER_LOOP="${QSG_RENDER_LOOP:-basic}"
+    else
+        for _uevent in /sys/class/drm/card[0-9]*/device/uevent; do
+            [[ -r $_uevent ]] || continue
+            if grep -Eq '^DRIVER=(virtio_gpu|qxl|bochs-drm|vmwgfx|vboxvideo|cirrus|simpledrm)$' "$_uevent" 2>/dev/null; then
+                export TSUKUYOMI_VM=1
+                export TSUKUYOMI_SOFTWARE_RENDERER=1
+                export QSG_RENDER_LOOP="${QSG_RENDER_LOOP:-basic}"
+                break
+            fi
+        done
+    fi
+fi
 export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 for exports in "${XDG_DATA_HOME:-$HOME/.local/share}/flatpak/exports/share" /var/lib/flatpak/exports/share; do
     case ":$XDG_DATA_DIRS:" in
