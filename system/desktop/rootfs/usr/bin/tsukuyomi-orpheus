@@ -1,0 +1,571 @@
+#!/usr/bin/env python3
+"""Tsukuyomi OS native integration CLI for Orpheus desktop music player.
+
+Provides safe package lifecycle management via GitHub Releases (.pacman x64),
+Polkit-gated pacman installation, Super+J summon/focus integration,
+and environment diagnostics for Tsukuyomi Hub.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+RELEASES_REPO = "alifconstantine/orpheus-release"
+RELEASES_API = f"https://api.github.com/repos/{RELEASES_REPO}/releases?per_page=15"
+PKG_HELPER = "/usr/lib/tsukuyomi/orpheus-pkg-helper"
+ALLOWED_PKGNAMES = (
+    "orpheus",
+    "orpheus-desktop",
+    "orpheus-bin",
+)
+ALLOWED_DOWNLOAD_HOSTS = frozenset({
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+})
+TAG_VER_RE = re.compile(r"^(?:orpheus-)?v?(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?)$", re.IGNORECASE)
+PACMAN_X64_RE = re.compile(r"(?:^|[._-])(?:x64|x86_64|amd64)(?:[.-].*)?\.(?:pacman|pkg\.tar\.zst)$", re.IGNORECASE)
+SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def xdg_config_home() -> Path:
+    val = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    return Path(val) if val else Path.home() / ".config"
+
+
+def xdg_cache_home() -> Path:
+    val = os.environ.get("XDG_CACHE_HOME", "").strip()
+    return Path(val) if val else Path.home() / ".cache"
+
+
+def tsukuyomi_config_path() -> Path:
+    return xdg_config_home() / "tsukuyomi" / "orpheus.json"
+
+
+def release_cache_path() -> Path:
+    return xdg_cache_home() / "tsukuyomi" / "orpheus-latest-release.json"
+
+
+def download_dir() -> Path:
+    return xdg_cache_home() / "tsukuyomi" / "orpheus-downloads"
+
+
+def read_json(path: Path, default: Any = None) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def write_json_atomic(path: Path, payload: Any, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def parse_semver(ver: str) -> tuple[int, int, int] | None:
+    m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)", str(ver).strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def compare_versions(a: str, b: str) -> int:
+    pa = parse_semver(a)
+    pb = parse_semver(b)
+    if pa is None or pb is None:
+        return 0
+    return (pa > pb) - (pa < pb)
+
+
+def is_allowed_download_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    return parsed.scheme == "https" and (parsed.hostname or "").lower() in ALLOWED_DOWNLOAD_HOSTS
+
+
+def load_tsukuyomi_settings() -> dict[str, Any]:
+    raw = read_json(tsukuyomi_config_path(), {})
+    if not isinstance(raw, dict):
+        raw = {}
+    return {
+        "enabled": bool(raw.get("enabled", True)),
+    }
+
+
+def save_tsukuyomi_settings(data: dict[str, Any]) -> None:
+    write_json_atomic(tsukuyomi_config_path(), data, mode=0o644)
+
+
+def detect_installed() -> dict[str, Any]:
+    pkgname = None
+    pkgver = None
+    for cand in ALLOWED_PKGNAMES:
+        res = subprocess.run(["pacman", "-Q", cand], capture_output=True, text=True)
+        if res.returncode == 0 and res.stdout.strip():
+            parts = res.stdout.strip().split()
+            pkgname = parts[0]
+            pkgver = parts[1].split("-", 1)[0] if len(parts) > 1 else ""
+            break
+
+    bin_path = None
+    for cand in (
+        "/opt/orpheus/bin/Orpheus",
+        "/opt/orpheus/bin/orpheus",
+        "/usr/lib/orpheus/bin/Orpheus",
+        "/usr/bin/orpheus",
+    ):
+        if Path(cand).is_file() and os.access(cand, os.X_OK):
+            bin_path = cand
+            break
+
+    installed = bool(pkgname or bin_path)
+    return {
+        "installed": installed,
+        "packageName": pkgname or "",
+        "version": pkgver or "",
+        "binaryPath": bin_path or "",
+    }
+
+
+def detect_running() -> tuple[bool, str]:
+    if shutil.which("hyprctl"):
+        res = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True)
+        if res.returncode == 0:
+            try:
+                clients = json.loads(res.stdout)
+                if isinstance(clients, list):
+                    for c in clients:
+                        cls = str(c.get("class") or "").lower()
+                        title = str(c.get("title") or "").lower()
+                        if cls == "orpheus" or "orpheus" in cls or title == "orpheus":
+                            return True, str(c.get("address") or "")
+            except ValueError:
+                pass
+    pg = subprocess.run(["pgrep", "-f", "/opt/orpheus/bin/Orpheus"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return (pg.returncode == 0), ""
+
+
+def detect_environment() -> dict[str, Any]:
+    mpv_ready = bool(
+        Path("/opt/orpheus/lib/app/resources/libmpv.so.2").exists()
+        or Path("/usr/lib/libmpv.so.2").exists()
+        or shutil.which("mpv")
+    )
+    mpris_active = False
+    if shutil.which("playerctl"):
+        try:
+            res = subprocess.run(["playerctl", "-l"], capture_output=True, text=True, timeout=2)
+            if res.returncode == 0:
+                mpris_active = any("orpheus" in line.lower() for line in res.stdout.splitlines())
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return {
+        "mpvReady": mpv_ready,
+        "playerctlInstalled": bool(shutil.which("playerctl")),
+        "mprisActive": mpris_active,
+        "softwareRenderer": os.environ.get("TSUKUYOMI_SOFTWARE_RENDERER") == "1" or os.environ.get("TSUKUYOMI_VM") == "1",
+    }
+
+
+def http_get_text(url: str, timeout: int = 12) -> str:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "tsukuyomi-orpheus/1.0",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def parse_sha256sums(content: str, asset_name: str) -> str | None:
+    target = asset_name.strip()
+    for line in content.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, fname = parts[0].strip(), parts[1].strip().lstrip("*")
+        if fname == target or Path(fname).name == target:
+            if SHA256_HEX_RE.match(digest):
+                return digest.lower()
+    return None
+
+
+def fetch_latest_pacman_release() -> dict[str, Any] | None:
+    raw = http_get_text(RELEASES_API, timeout=15)
+    releases = json.loads(raw)
+    if not isinstance(releases, list):
+        return None
+
+    candidates: list[dict[str, Any]] = []
+    for item in releases:
+        if not isinstance(item, dict) or item.get("draft") or item.get("prerelease"):
+            continue
+        tag = str(item.get("tag_name") or "")
+        m = TAG_VER_RE.match(tag)
+        if not m:
+            continue
+        version = m.group(1)
+        assets = item.get("assets") or []
+        if not isinstance(assets, list):
+            continue
+
+        pacman_asset = None
+        sums_asset = None
+        for entry in assets:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "")
+            url = str(entry.get("browser_download_url") or "")
+            if not is_allowed_download_url(url):
+                continue
+            if re.search(r"sha256sums.*linux", name, re.IGNORECASE):
+                sums_asset = entry
+            if (
+                re.search(r"orpheus", name, re.IGNORECASE)
+                and not re.search(r"debug|unsigned", name, re.IGNORECASE)
+                and PACMAN_X64_RE.search(name)
+            ):
+                pacman_asset = entry
+
+        if not pacman_asset:
+            continue
+
+        sha = None
+        digest = pacman_asset.get("digest")
+        if isinstance(digest, str) and digest.lower().startswith("sha256:"):
+            raw_hex = digest.split(":", 1)[1].strip()
+            if SHA256_HEX_RE.match(raw_hex):
+                sha = raw_hex.lower()
+        if not sha and sums_asset:
+            try:
+                sums_txt = http_get_text(str(sums_asset["browser_download_url"]), timeout=10)
+                sha = parse_sha256sums(sums_txt, str(pacman_asset["name"]))
+            except (OSError, urllib.error.URLError):
+                pass
+
+        candidates.append({
+            "version": version,
+            "tag": tag,
+            "date": str(item.get("published_at") or ""),
+            "assetName": str(pacman_asset["name"]),
+            "assetUrl": str(pacman_asset["browser_download_url"]),
+            "assetSize": int(pacman_asset.get("size") or 0),
+            "sha256": sha,
+            "source": "github-releases",
+            "checkedAt": int(time.time() * 1000),
+        })
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda c: parse_semver(c["version"]) or (0, 0, 0), reverse=True)
+    return candidates[0]
+
+
+def refresh_shell_icons() -> None:
+    if shutil.which("ryoku-shell"):
+        try:
+            subprocess.run(
+                ["ryoku-shell", "icons"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def cmd_status() -> int:
+    inst = detect_installed()
+    settings = load_tsukuyomi_settings()
+    running, _ = detect_running()
+    cached = read_json(release_cache_path(), None)
+    if not isinstance(cached, dict):
+        cached = None
+    update_available = False
+    if inst["installed"] and inst["version"] and cached and cached.get("version"):
+        update_available = compare_versions(cached["version"], inst["version"]) > 0
+
+    payload = {
+        **inst,
+        "enabled": settings["enabled"],
+        "running": running,
+        "latestRelease": cached,
+        "updateAvailable": update_available,
+        "environment": detect_environment(),
+    }
+    print(json.dumps(payload))
+    return 0
+
+
+def cmd_check_update() -> int:
+    try:
+        release = fetch_latest_pacman_release()
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": f"Failed to check releases: {exc}"}))
+        return 1
+
+    if release is None:
+        print(json.dumps({
+            "ok": False,
+            "error": f"No Linux x64 .pacman release asset found in {RELEASES_REPO} yet.",
+        }))
+        return 1
+
+    write_json_atomic(release_cache_path(), release, mode=0o644)
+    inst = detect_installed()
+    update_available = bool(
+        inst["installed"] and inst["version"] and compare_versions(release["version"], inst["version"]) > 0
+    )
+    print(json.dumps({
+        "ok": True,
+        "installed": inst["installed"],
+        "installedVersion": inst["version"],
+        "updateAvailable": update_available,
+        "release": release,
+    }))
+    return 0
+
+
+def download_and_verify(release: dict[str, Any]) -> Path:
+    url = str(release["assetUrl"])
+    if not is_allowed_download_url(url):
+        raise RuntimeError(f"Blocked untrusted download URL: {url}")
+
+    d_dir = download_dir()
+    d_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", str(release.get("assetName") or "orpheus.pacman")).strip("-")
+    if not (safe_name.endswith(".pacman") or safe_name.endswith(".pkg.tar.zst")):
+        safe_name += ".pacman"
+    dest = d_dir / safe_name
+    tmp = d_dir / f".{safe_name}.{os.getpid()}.partial"
+
+    req = urllib.request.Request(url, headers={"User-Agent": "tsukuyomi-orpheus/1.0"})
+    hasher = hashlib.sha256()
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp, tmp.open("wb") as out:
+            final_url = resp.geturl()
+            if not is_allowed_download_url(final_url):
+                raise RuntimeError(f"Blocked untrusted redirect target: {final_url}")
+            while True:
+                chunk = resp.read(131072)
+                if not chunk:
+                    break
+                out.write(chunk)
+                hasher.update(chunk)
+
+        expected = release.get("sha256")
+        actual = hasher.hexdigest().lower()
+        if isinstance(expected, str) and SHA256_HEX_RE.match(expected):
+            if actual != expected.lower():
+                raise RuntimeError(
+                    f"SHA-256 verification failed for {safe_name} (expected {expected[:12]}..., got {actual[:12]}...)"
+                )
+
+        os.replace(tmp, dest)
+        os.chmod(dest, 0o644)
+        return dest
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def cmd_install_or_update(local_file: str | None = None) -> int:
+    downloaded: Path | None = None
+    try:
+        if local_file:
+            pkg_path = Path(local_file).resolve()
+            if not pkg_path.is_file():
+                print(json.dumps({"ok": False, "error": f"Package file not found: {pkg_path}"}))
+                return 1
+        else:
+            release = fetch_latest_pacman_release()
+            if not release:
+                print(json.dumps({
+                    "ok": False,
+                    "error": f"No Linux x64 .pacman release published in {RELEASES_REPO} yet.",
+                }))
+                return 1
+            write_json_atomic(release_cache_path(), release, mode=0o644)
+            downloaded = download_and_verify(release)
+            pkg_path = downloaded
+
+        subprocess.run(["pkill", "-f", "/opt/orpheus/bin/Orpheus"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        res = subprocess.run(
+            ["pkexec", PKG_HELPER, "install", str(pkg_path)],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or f"pkexec exited with code {res.returncode}").strip()
+            print(json.dumps({"ok": False, "error": err}))
+            return res.returncode
+
+        if not tsukuyomi_config_path().exists():
+            save_tsukuyomi_settings({"enabled": True})
+
+        refresh_shell_icons()
+        inst = detect_installed()
+        print(json.dumps({"ok": True, **inst}))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+    finally:
+        if downloaded is not None:
+            try:
+                downloaded.unlink()
+            except OSError:
+                pass
+
+
+def cmd_uninstall() -> int:
+    subprocess.run(["pkill", "-f", "/opt/orpheus/bin/Orpheus"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    res = subprocess.run(
+        ["pkexec", PKG_HELPER, "uninstall"],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or f"Uninstall failed (code {res.returncode})").strip()
+        print(json.dumps({"ok": False, "error": err}))
+        return res.returncode
+    refresh_shell_icons()
+    print(json.dumps({"ok": True, "installed": False}))
+    return 0
+
+
+def cmd_set_enabled(enabled: bool) -> int:
+    save_tsukuyomi_settings({"enabled": enabled})
+    print(json.dumps({"ok": True, "enabled": enabled}))
+    return 0
+
+
+def build_launch_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ if base_env is None else base_env)
+    # Prevent glibc arena fragmentation in Compose Desktop / JVM 21 + libmpv.
+    env.setdefault("MALLOC_ARENA_MAX", "2")
+    if env.get("TSUKUYOMI_SOFTWARE_RENDERER") == "1" or env.get("TSUKUYOMI_VM") == "1":
+        env.setdefault("SKIKO_RENDER_API", "SOFTWARE")
+    return env
+
+
+def cmd_launch(extra_args: list[str]) -> int:
+    inst = detect_installed()
+    if not inst["installed"] or not inst["binaryPath"]:
+        print("Orpheus is not installed. Install it from Tsukuyomi Hub -> Orpheus.", file=sys.stderr)
+        return 1
+    env = build_launch_env()
+    argv = [inst["binaryPath"], *extra_args]
+    os.execvpe(argv[0], argv, env)
+    return 0
+
+
+def cmd_summon() -> int:
+    settings = load_tsukuyomi_settings()
+    if not settings["enabled"]:
+        return 0
+    inst = detect_installed()
+    if not inst["installed"] or not inst["binaryPath"]:
+        return 0
+
+    running, address = detect_running()
+    if running and address and shutil.which("hyprctl"):
+        subprocess.run(
+            ["hyprctl", "dispatch", "focuswindow", f"address:{address}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return 0
+
+    env = build_launch_env()
+    subprocess.Popen(
+        [inst["binaryPath"]],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="tsukuyomi-orpheus")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("status")
+    sub.add_parser("check-update")
+
+    p_inst = sub.add_parser("install")
+    p_inst.add_argument("--file", dest="local_file", default=None)
+
+    p_upd = sub.add_parser("update")
+    p_upd.add_argument("--file", dest="local_file", default=None)
+
+    sub.add_parser("uninstall")
+    sub.add_parser("enable")
+    sub.add_parser("disable")
+    sub.add_parser("summon")
+
+    p_launch = sub.add_parser("launch")
+    p_launch.add_argument("extra_args", nargs=argparse.REMAINDER)
+
+    args = parser.parse_args(argv)
+    cmd = args.command
+    if cmd == "status":
+        return cmd_status()
+    if cmd == "check-update":
+        return cmd_check_update()
+    if cmd in ("install", "update"):
+        return cmd_install_or_update(args.local_file)
+    if cmd == "uninstall":
+        return cmd_uninstall()
+    if cmd == "enable":
+        return cmd_set_enabled(True)
+    if cmd == "disable":
+        return cmd_set_enabled(False)
+    if cmd == "summon":
+        return cmd_summon()
+    if cmd == "launch":
+        return cmd_launch(args.extra_args)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

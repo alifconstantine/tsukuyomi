@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# Root package helper for Orpheus (.pacman) invoked via pkexec.
+# Enforces strict package identity checks before invoking pacman.
+set -euo pipefail
+
+ALLOWED_PKGNAMES=(
+    orpheus
+    orpheus-desktop
+    orpheus-bin
+)
+
+DESKTOP_OVERRIDE="/usr/local/share/applications/orpheus.desktop"
+HELPER_ICON_TARGETS=(
+    "/usr/share/icons/hicolor/512x512/apps/orpheus.png"
+    "/usr/share/icons/hicolor/256x256/apps/orpheus.png"
+    "/usr/share/pixmaps/orpheus.png"
+    "/usr/local/share/icons/hicolor/512x512/apps/orpheus.png"
+    "/usr/local/share/icons/hicolor/256x256/apps/orpheus.png"
+)
+
+refresh_caches() {
+    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/local/share/applications /usr/share/applications >/dev/null 2>&1 || true
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        for dir in /usr/share/icons/hicolor /usr/local/share/icons/hicolor; do
+            [[ -d $dir ]] && gtk-update-icon-cache -f -t "$dir" >/dev/null 2>&1 || true
+        done
+    fi
+}
+
+install_hicolor_icons() {
+    local src=""
+    for cand in \
+        "/usr/share/icons/hicolor/512x512/apps/orpheus.png" \
+        "/usr/share/icons/hicolor/256x256/apps/orpheus.png" \
+        "/opt/orpheus/lib/Orpheus.png" \
+        "/opt/orpheus/share/icons/orpheus.png"; do
+        if [[ -f $cand ]]; then
+            src=$cand
+            break
+        fi
+    done
+    [[ -n $src ]] || return 1
+    local dst
+    for dst in "${HELPER_ICON_TARGETS[@]}"; do
+        [[ $src == "$dst" ]] && continue
+        if [[ -e $dst ]] && pacman -Qo "$dst" >/dev/null 2>&1; then
+            continue
+        fi
+        install -d -m 0755 "$(dirname "$dst")"
+        install -m 0644 "$src" "$dst"
+    done
+    return 0
+}
+
+remove_helper_icons() {
+    local dst
+    for dst in "${HELPER_ICON_TARGETS[@]}"; do
+        [[ -e $dst ]] || continue
+        if ! pacman -Qo "$dst" >/dev/null 2>&1; then
+            rm -f -- "$dst"
+        fi
+    done
+}
+
+is_allowed_pkgname() {
+    local candidate=${1:-}
+    local allowed
+    for allowed in "${ALLOWED_PKGNAMES[@]}"; do
+        [[ $candidate == "$allowed" ]] && return 0
+    done
+    return 1
+}
+
+find_installed_pkgname() {
+    local allowed
+    for allowed in "${ALLOWED_PKGNAMES[@]}"; do
+        if pacman -Qq "$allowed" >/dev/null 2>&1; then
+            printf '%s\n' "$allowed"
+            return 0
+        fi
+    done
+    return 1
+}
+
+write_launcher_override() {
+    local icon_value="orpheus"
+    if ! install_hicolor_icons; then
+        if [[ -f "/opt/orpheus/lib/Orpheus.png" ]]; then
+            icon_value="/opt/orpheus/lib/Orpheus.png"
+        fi
+    fi
+    install -d -m 0755 /usr/local/share/applications
+    cat > "$DESKTOP_OVERRIDE" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Orpheus
+GenericName=Music Player
+Comment=Native YouTube Music & Synced Lyrics Player for Tsukuyomi OS
+Exec=/usr/bin/tsukuyomi-orpheus launch %U
+Icon=$icon_value
+Terminal=false
+Categories=AudioVideo;Audio;Music;Player;
+MimeType=x-scheme-handler/orpheus;x-scheme-handler/simpmusic;x-scheme-handler/wordbyword;
+StartupWMClass=Orpheus
+StartupNotify=true
+EOF
+    chmod 0644 "$DESKTOP_OVERRIDE"
+    refresh_caches
+}
+
+remove_launcher_override() {
+    rm -f -- "$DESKTOP_OVERRIDE"
+    remove_helper_icons
+    refresh_caches
+}
+
+cmd=${1:-}
+case "$cmd" in
+    install)
+        pkg_path=${2:-}
+        if [[ -z $pkg_path || ! -f $pkg_path || -L $pkg_path ]]; then
+            echo "Orpheus package file not found or invalid." >&2
+            exit 2
+        fi
+        case "$pkg_path" in
+            *.pacman|*.pkg.tar.zst|*.pkg.tar.xz) ;;
+            *)
+                echo "Refusing unsupported package extension: $pkg_path" >&2
+                exit 2
+                ;;
+        esac
+        pkginfo=$(bsdtar -xOf "$pkg_path" .PKGINFO 2>/dev/null || true)
+        pkgname=$(printf '%s\n' "$pkginfo" | awk -F' = ' '$1 == "pkgname" { print $2; exit }')
+        if ! is_allowed_pkgname "$pkgname"; then
+            echo "Refusing non-Orpheus package: ${pkgname:-<unknown>}" >&2
+            exit 3
+        fi
+        remove_helper_icons
+        pacman -U --noconfirm "$pkg_path"
+        write_launcher_override
+        ;;
+    uninstall)
+        installed=$(find_installed_pkgname || true)
+        if [[ -z $installed ]]; then
+            remove_launcher_override
+            echo "Orpheus is not installed."
+            exit 0
+        fi
+        pacman -Rns --noconfirm "$installed"
+        remove_launcher_override
+        ;;
+    *)
+        echo "Usage: orpheus-pkg-helper {install <package.pacman>|uninstall}" >&2
+        exit 2
+        ;;
+esac
