@@ -142,6 +142,8 @@ def cmd_init(args: argparse.Namespace) -> int:
     if args.gpu == "swiftshader":
         props["ro.hardware.gralloc"] = "default"
         props["ro.hardware.egl"] = "swiftshader"
+        props["debug.sf.latch_unsignaled"] = "1"
+        props["ro.surface_flinger.use_content_detection_for_refresh_rate"] = "false"
     else:
         props["ro.hardware.gralloc"] = "gbm"
         props["ro.hardware.egl"] = "mesa"
@@ -150,7 +152,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         props["persist.waydroid.multi_windows"] = "false"
         props["persist.waydroid.width"] = str(width)
         props["persist.waydroid.height"] = str(height)
-        props["ro.sf.lcd_density"] = "240" if width <= 560 else "220"
+        props["ro.sf.lcd_density"] = "160" if width <= 380 else ("180" if width <= 520 else "200")
 
     _update_cfg_section("properties", props)
     # Waydroid 1.6.3 already auto-skips NVIDIA render nodes; avoid pinning a

@@ -8,13 +8,17 @@ import fcntl
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.parse
 from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 from typing import Optional
@@ -690,6 +694,165 @@ def _existing_app_id(slug: str, exe: Path) -> str | None:
     return None
 
 
+WIN_URL_SHIM = Path("/usr/lib/tsukuyomi/win-xdg-open-shim")
+SAFE_URL_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]{1,31}$")
+BLOCKED_URL_SCHEMES = frozenset({
+    "http", "https", "file", "mailto", "ftp", "ftps", "tel", "sms", "data",
+    "javascript", "about", "blob", "chrome", "edge", "microsoft-edge", "view-source",
+    "ws", "wss", "callto", "news", "nntp", "irc", "magnet",
+})
+
+
+def _is_safe_bridge_url(raw: str) -> bool:
+    url = raw.strip()
+    if not url or len(url) > 4096:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in url):
+        return False
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if not parsed.netloc:
+        return False
+    return True
+
+
+def _discover_prefix_url_schemes(prefix: Path, exe_name: str) -> list[str]:
+    """Extract custom Windows URL protocol schemes handled by exe_name from Wine registries."""
+    target_exe = exe_name.strip().lower()
+    if not target_exe:
+        return []
+    protocols: set[str] = set()
+    commands: dict[str, str] = {}
+    section_re = re.compile(r"^\[(?:Software\\\\Classes\\\\)?([^\]]+)\]", re.IGNORECASE)
+    for reg_name in ("user.reg", "system.reg"):
+        reg_path = prefix / reg_name
+        if not reg_path.is_file():
+            continue
+        try:
+            text = reg_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        cur_sec = ""
+        for line in text.splitlines():
+            s = line.strip()
+            if s.startswith("["):
+                m = section_re.match(s)
+                cur_sec = m.group(1).replace("\\\\", "\\") if m else ""
+                continue
+            if not cur_sec:
+                continue
+            if "\\" not in cur_sec and s.startswith('"URL Protocol"='):
+                protocols.add(cur_sec.lower())
+            elif cur_sec.lower().endswith("\\shell\\open\\command") and s.startswith("@="):
+                scheme = cur_sec.split("\\", 1)[0].lower()
+                commands[scheme] = s.lower()
+    found: list[str] = []
+    for scheme in sorted(protocols):
+        if scheme in BLOCKED_URL_SCHEMES or scheme.startswith(("ms-", "search-", "windows")):
+            continue
+        if not SAFE_URL_SCHEME_RE.fullmatch(scheme):
+            continue
+        cmd = commands.get(scheme, "")
+        if target_exe in cmd:
+            found.append(scheme)
+    return found
+
+
+def _open_host_url(url: str) -> bool:
+    if not shutil.which("xdg-open"):
+        return False
+    try:
+        subprocess.Popen(
+            ["xdg-open", url],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except OSError:
+        return False
+
+
+@contextmanager
+def _win_url_bridge(enabled: bool = True):
+    """Host-side Unix socket that lets sandboxed Wine apps open http(s):// URLs in the host browser."""
+    if not enabled or not WIN_URL_SHIM.is_file():
+        yield None
+        return
+    rt = xdg_runtime_dir()
+    if not rt.is_dir():
+        yield None
+        return
+    sock_path = rt / f"tsukuyomi-win-url-{os.getpid()}-{secrets.token_hex(6)}.sock"
+    stop_event = threading.Event()
+    srv: socket.socket | None = None
+    thread: threading.Thread | None = None
+    try:
+        sock_path.unlink(missing_ok=True)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        os.chmod(sock_path, 0o600)
+        srv.listen(8)
+        srv.settimeout(0.25)
+
+        def _serve() -> None:
+            recent: list[float] = []
+            while not stop_event.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    conn.settimeout(1.5)
+                    try:
+                        data = conn.recv(4200)
+                    except OSError:
+                        continue
+                    url = data.decode("utf-8", errors="ignore").splitlines()[0].strip() if data else ""
+                    now = time.monotonic()
+                    recent = [t for t in recent if now - t < 2.0]
+                    if len(recent) >= 3 or not _is_safe_bridge_url(url):
+                        try:
+                            conn.sendall(b"ERR\n")
+                        except OSError:
+                            pass
+                        continue
+                    recent.append(now)
+                    if _open_host_url(url):
+                        try:
+                            conn.sendall(b"OK\n")
+                        except OSError:
+                            pass
+                        continue
+                    try:
+                        conn.sendall(b"ERR\n")
+                    except OSError:
+                        pass
+
+        thread = threading.Thread(target=_serve, name="tsukuyomi-win-url-bridge", daemon=True)
+        thread.start()
+        yield sock_path
+    except OSError:
+        yield None
+    finally:
+        stop_event.set()
+        if srv is not None:
+            try:
+                srv.close()
+            except OSError:
+                pass
+        if thread is not None:
+            thread.join(timeout=1.0)
+        try:
+            sock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _write_desktop_entry(app_rec: dict[str, object]) -> None:
     app_id = validate_slug(str(app_rec["id"]))
     name = sanitize_desktop_value(str(app_rec["name"]), app_id)
@@ -708,6 +871,13 @@ def _write_desktop_entry(app_rec: dict[str, object]) -> None:
     action_wayland = format_desktop_exec(["/usr/lib/tsukuyomi/tsukuyomi-win", "toggle-wayland", app_id])
     action_uninstall = format_desktop_exec(["/usr/lib/tsukuyomi/tsukuyomi-win", "uninstall", app_id])
 
+    prefix = prefixes_dir() / validate_slug(str(app_rec["slug"]))
+    url_schemes = _discover_prefix_url_schemes(prefix, exe_path.name)
+    mime_line = ""
+    if url_schemes:
+        app_rec["url_schemes"] = url_schemes
+        mime_line = "MimeType=" + "".join(f"x-scheme-handler/{s};" for s in url_schemes) + "\n"
+
     desktop_content = (
         "[Desktop Entry]\n"
         "Type=Application\n"
@@ -720,6 +890,7 @@ def _write_desktop_entry(app_rec: dict[str, object]) -> None:
         f"StartupWMClass={wm_class}\n"
         "Categories=Utility;X-Tsukuyomi-Windows;\n"
         f"Keywords=windows;exe;wine;{app_rec['slug']};\n"
+        f"{mime_line}"
         "X-Tsukuyomi-Runtime=windows\n"
         f"X-Tsukuyomi-AppId={app_id}\n"
         "Actions=OpenPrefix;WineCfg;ToggleWayland;Uninstall;\n\n"
@@ -749,6 +920,7 @@ def _build_bwrap_argv(
     ro_binds: list[tuple[Path, Path]],
     cwd: Optional[Path],
     lock_fd: int | None = None,
+    url_bridge_sock: Path | None = None,
 ) -> list[str]:
     if not shutil.which("bwrap"):
         raise ValueError("Windows app isolation is unavailable. Install the Tsukuyomi compatibility packages.")
@@ -828,6 +1000,12 @@ def _build_bwrap_argv(
             sock = rt / sock_name
             if sock.exists():
                 bwrap.extend(["--bind", str(sock), str(sock)])
+        if url_bridge_sock is not None and url_bridge_sock.exists() and WIN_URL_SHIM.is_file():
+            bwrap.extend([
+                "--bind", str(url_bridge_sock), str(url_bridge_sock),
+                "--setenv", "TSUKUYOMI_WIN_URL_SOCK", str(url_bridge_sock),
+                "--ro-bind", str(WIN_URL_SHIM), "/usr/bin/xdg-open",
+            ])
 
     home = Path.home()
     bwrap.extend(["--dir", str(home)])
@@ -1057,11 +1235,13 @@ def _install_in_prefix(
             e_drive.unlink(missing_ok=True)
             e_drive.symlink_to(mount_root)
             try:
-                argv = _build_bwrap_argv(
-                    _wait_for_wine_children(base_bin + [run_target] + lnk_extra_args),
-                    env=env, prefix=prefix, ro_binds=ro_binds, cwd=sandbox_cwd,
-                )
-                subprocess.run(argv, env=env, stdout=sys.stderr, check=True)
+                with _win_url_bridge(enabled=True) as url_sock:
+                    argv = _build_bwrap_argv(
+                        _wait_for_wine_children(base_bin + [run_target] + lnk_extra_args),
+                        env=env, prefix=prefix, ro_binds=ro_binds, cwd=sandbox_cwd,
+                        url_bridge_sock=url_sock,
+                    )
+                    subprocess.run(argv, env=env, stdout=sys.stderr, check=True)
             finally:
                 e_drive.unlink(missing_ok=True)
         else:
@@ -1315,10 +1495,12 @@ def _launch_registered_app(args: argparse.Namespace, rec: dict, prefix: Path, ex
             e_drive.unlink(missing_ok=True)
             e_drive.symlink_to(open_root)
         try:
-            bwrap_argv = _build_bwrap_argv(
-                _wait_for_wine_children(argv), env=env, prefix=prefix, ro_binds=ro_binds, cwd=exe.parent,
-            )
-            return subprocess.run(bwrap_argv, env=env, shell=False).returncode
+            with _win_url_bridge(enabled=True) as url_sock:
+                bwrap_argv = _build_bwrap_argv(
+                    _wait_for_wine_children(argv), env=env, prefix=prefix, ro_binds=ro_binds, cwd=exe.parent,
+                    url_bridge_sock=url_sock,
+                )
+                return subprocess.run(bwrap_argv, env=env, shell=False).returncode
         finally:
             if mapped_open:
                 e_drive.unlink(missing_ok=True)

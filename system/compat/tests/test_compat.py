@@ -162,9 +162,9 @@ class CompatTests(unittest.TestCase):
             tsukuyomi_droid, "detect_hypr_monitor",
             return_value={"width": 1920, "height": 1200, "scale": 1.5},
         ):
-            self.assertEqual(tsukuyomi_droid._phone_viewport("auto"), (480, 688))
-            self.assertEqual(tsukuyomi_droid._phone_viewport("compact"), (390, 688))
-            self.assertEqual(tsukuyomi_droid._phone_viewport("wide"), (550, 688))
+            self.assertEqual(tsukuyomi_droid._phone_viewport("auto"), (412, 640))
+            self.assertEqual(tsukuyomi_droid._phone_viewport("compact"), (360, 640))
+            self.assertEqual(tsukuyomi_droid._phone_viewport("wide"), (480, 640))
 
     def test_duplicate_launch_focuses_existing_window_in_locked_prefix(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -696,6 +696,71 @@ class CompatTests(unittest.TestCase):
                 zf.writestr("AndroidManifest.xml", bad_axml)
             info = droid_apk.inspect_android_package(apk)
             self.assertIn("error", info)
+
+    def test_win_url_bridge_validates_schemes_and_binds_without_dbus(self) -> None:
+        self.assertTrue(tsukuyomi_win._is_safe_bridge_url("https://accounts.google.com/o/oauth2/auth?state=1"))
+        self.assertTrue(tsukuyomi_win._is_safe_bridge_url("http://127.0.0.1:4321/callback"))
+        self.assertFalse(tsukuyomi_win._is_safe_bridge_url("file:///etc/passwd"))
+        self.assertFalse(tsukuyomi_win._is_safe_bridge_url("javascript:alert(1)"))
+        self.assertFalse(tsukuyomi_win._is_safe_bridge_url("https://evil.com/\nrm -rf /"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = Path(tmp) / "rt"
+            rt.mkdir()
+            (rt / "bus").write_text("", encoding="utf-8")
+            prefix = Path(tmp) / "pfx"
+            prefix.mkdir()
+            shim = LIB_DIR / "win-xdg-open-shim"
+            with mock.patch.object(tsukuyomi_win, "WIN_URL_SHIM", shim), \
+                 mock.patch.object(tsukuyomi_win, "xdg_runtime_dir", return_value=rt), \
+                 mock.patch.object(tsukuyomi_win, "shared_dir", return_value=Path(tmp) / "shared"), \
+                 mock.patch.object(tsukuyomi_win.shutil, "which", return_value="/usr/bin/bwrap"), \
+                 mock.patch.object(tsukuyomi_win, "_open_host_url", return_value=True) as open_url:
+                with tsukuyomi_win._win_url_bridge(enabled=True) as sock_path:
+                    self.assertIsNotNone(sock_path)
+                    assert sock_path is not None
+                    argv = tsukuyomi_win._build_bwrap_argv(
+                        ["wine", "app.exe"], env={"HOME": str(Path.home())},
+                        prefix=prefix, ro_binds=[], cwd=None, url_bridge_sock=sock_path,
+                    )
+                    joined = " ".join(argv)
+                    self.assertNotIn(str(rt / "bus"), joined)
+                    self.assertIn(str(sock_path), joined)
+                    self.assertIn("--ro-bind", argv)
+                    self.assertIn("/usr/bin/xdg-open", argv)
+                    # Exercise the real shim against the live host bridge socket
+                    ok_res = subprocess.run(
+                        [sys.executable, str(shim), "https://example.com/oauth"],
+                        env={**os.environ, "TSUKUYOMI_WIN_URL_SOCK": str(sock_path)},
+                        capture_output=True,
+                    )
+                    self.assertEqual(ok_res.returncode, 0)
+                    bad_res = subprocess.run(
+                        [sys.executable, str(shim), "file:///etc/passwd"],
+                        env={**os.environ, "TSUKUYOMI_WIN_URL_SOCK": str(sock_path)},
+                        capture_output=True,
+                    )
+                    self.assertNotEqual(bad_res.returncode, 0)
+                open_url.assert_called_once_with("https://example.com/oauth")
+                self.assertFalse(sock_path.exists())
+
+    def test_win_discovers_safe_custom_url_schemes_from_registry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp) / "pfx"
+            prefix.mkdir()
+            (prefix / "user.reg").write_text(
+                '[Software\\\\Classes\\\\myapp]\n'
+                '"URL Protocol"=""\n'
+                '[Software\\\\Classes\\\\myapp\\\\shell\\\\open\\\\command]\n'
+                '@="\\"C:\\\\Program Files\\\\MyApp\\\\myapp.exe\\" \\"%1\\""\n'
+                '[Software\\\\Classes\\\\https]\n'
+                '"URL Protocol"=""\n'
+                '[Software\\\\Classes\\\\https\\\\shell\\\\open\\\\command]\n'
+                '@="\\"C:\\\\Program Files\\\\MyApp\\\\myapp.exe\\" \\"%1\\""\n',
+                encoding="utf-8",
+            )
+            schemes = tsukuyomi_win._discover_prefix_url_schemes(prefix, "myapp.exe")
+            self.assertEqual(schemes, ["myapp"])
 
 
 if __name__ == "__main__":

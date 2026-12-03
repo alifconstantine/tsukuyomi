@@ -60,17 +60,17 @@ SYSTEM_HIDE_PKGS = {
 }
 
 VIEWPORT_PRESETS: dict[str, tuple[int, int, int]] = {
-    "compact": (390, 844, 280),
-    "phone": (450, 900, 300),
-    "tablet": (1024, 768, 220),
-    "landscape": (1280, 720, 220),
-    "fullhd": (1920, 1080, 260),
+    "compact": (360, 720, 160),
+    "phone": (412, 820, 180),
+    "tablet": (1024, 768, 200),
+    "landscape": (1280, 720, 200),
+    "fullhd": (1920, 1080, 240),
 }
 
 PHONE_VIEWPORTS: dict[str, tuple[int, int]] = {
-    "compact": (390, 844),
-    "standard": (480, 960),
-    "wide": (560, 1000),
+    "compact": (360, 720),
+    "standard": (412, 820),
+    "wide": (480, 860),
 }
 
 
@@ -310,8 +310,8 @@ def _phone_viewport(size: str) -> tuple[int, int]:
     avail_w = max(320.0, int(monitor["width"]) / scale - res_x)
     avail_h = max(480.0, int(monitor["height"]) / scale - res_y)
     # Android lays out to the real viewport. Preserve usable text width on short
-    # monitors by trimming the viewport height instead of shrinking both axes.
-    max_h = round(avail_h * (0.94 if res_y > 0 else 0.86))
+    # monitors while leaving clearance for the top bar and bottom dock.
+    max_h = round(avail_h * (0.86 if res_y > 0 else 0.80))
     max_w = round(avail_w * 0.90)
     height = min(height, max_h)
     width = min(width, max_w, round(height * 0.80))
@@ -361,6 +361,27 @@ def _wait_for_session_boot(timeout_sec: float = 120.0) -> bool:
     return False
 
 
+def _apply_swiftshader_session_tweaks() -> None:
+    """Trim Android transition overhead when running on SwiftShader software rendering."""
+    try:
+        gpu = detect_gpu_info()
+    except Exception:
+        return
+    if gpu.get("mode") != "swiftshader":
+        return
+    for key, val in (
+        ("window_animation_scale", "0.25"),
+        ("transition_animation_scale", "0.25"),
+        ("animator_duration_scale", "0.5"),
+    ):
+        try:
+            res = _adb_waydroid("shell", "settings", "put", "global", key, val, timeout=3, connect=False)
+            if res.returncode != 0:
+                break
+        except (OSError, subprocess.SubprocessError):
+            break
+
+
 def _ensure_container_and_session(
     *, multi_windows: bool | None = None, width: int = 0, height: int = 0,
     fake_touch_pkg: str = "", progress: Callable[[str], None] | None = None,
@@ -379,6 +400,7 @@ def _ensure_container_and_session(
     # service. Keep waiting instead of resetting a slow but healthy boot.
     if not _wait_for_session_boot():
         return False
+    _apply_swiftshader_session_tweaks()
     if multi_windows is None:
         return True
 

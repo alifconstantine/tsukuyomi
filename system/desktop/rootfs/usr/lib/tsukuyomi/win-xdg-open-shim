@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Sandboxed xdg-open shim for Tsukuyomi WinBridge.
+
+Forwards http(s):// OAuth and web URLs from a Bubblewrap-isolated Wine app
+over a dedicated per-launch Unix socket to the host browser without exposing
+the host D-Bus session bus or $HOME.
+"""
+
+from __future__ import annotations
+
+import os
+import socket
+import sys
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        return 2
+    url = sys.argv[1].strip()
+    if not url or len(url) > 4096:
+        return 1
+    low = url.lower()
+    if not (low.startswith("https://") or low.startswith("http://")):
+        return 1
+    sock_path = os.environ.get("TSUKUYOMI_WIN_URL_SOCK", "").strip()
+    if not sock_path:
+        return 1
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(3.0)
+            client.connect(sock_path)
+            client.sendall((url + "\n").encode("utf-8"))
+            reply = client.recv(16)
+            return 0 if reply.startswith(b"OK") else 1
+    except OSError:
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
