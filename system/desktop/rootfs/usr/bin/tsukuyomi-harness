@@ -506,6 +506,19 @@ def download_and_verify(release: dict[str, Any]) -> Path:
         raise
 
 
+def refresh_shell_icons() -> None:
+    if shutil.which("ryoku-shell"):
+        try:
+            subprocess.run(
+                ["ryoku-shell", "icons"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
 def cmd_install_or_update(local_file: str | None = None) -> int:
     downloaded: Path | None = None
     try:
@@ -542,6 +555,7 @@ def cmd_install_or_update(local_file: str | None = None) -> int:
         if not tsukuyomi_config_path().exists():
             save_tsukuyomi_settings({"enabled": True})
 
+        refresh_shell_icons()
         inst = detect_installed()
         print(json.dumps({"ok": True, **inst}))
         return 0
@@ -567,6 +581,7 @@ def cmd_uninstall() -> int:
         err = (res.stderr or res.stdout or f"Uninstall failed (code {res.returncode})").strip()
         print(json.dumps({"ok": False, "error": err}))
         return res.returncode
+    refresh_shell_icons()
     print(json.dumps({"ok": True, "installed": False}))
     return 0
 

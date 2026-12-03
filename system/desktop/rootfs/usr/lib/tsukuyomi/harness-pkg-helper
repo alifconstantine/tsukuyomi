@@ -11,6 +11,58 @@ ALLOWED_PKGNAMES=(
 )
 
 DESKTOP_OVERRIDE="/usr/local/share/applications/const-harness.desktop"
+HELPER_ICON_TARGETS=(
+    "/usr/share/icons/hicolor/512x512/apps/const-harness.png"
+    "/usr/share/icons/hicolor/256x256/apps/const-harness.png"
+    "/usr/share/pixmaps/const-harness.png"
+    "/usr/local/share/icons/hicolor/512x512/apps/const-harness.png"
+    "/usr/local/share/icons/hicolor/256x256/apps/const-harness.png"
+)
+
+refresh_caches() {
+    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/local/share/applications /usr/share/applications >/dev/null 2>&1 || true
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        for dir in /usr/share/icons/hicolor /usr/local/share/icons/hicolor; do
+            [[ -d $dir ]] && gtk-update-icon-cache -f -t "$dir" >/dev/null 2>&1 || true
+        done
+    fi
+}
+
+install_hicolor_icons() {
+    local src=""
+    for cand in \
+        "/usr/share/icons/hicolor/1024x1024/apps/const-harness.png" \
+        "/usr/share/icons/hicolor/512x512/apps/const-harness.png" \
+        "/usr/share/icons/hicolor/256x256/apps/const-harness.png" \
+        "/opt/Const Harness/resources/branding/icon.png"; do
+        if [[ -f $cand ]]; then
+            src=$cand
+            break
+        fi
+    done
+    [[ -n $src ]] || return 1
+    local dst
+    for dst in "${HELPER_ICON_TARGETS[@]}"; do
+        [[ $src == "$dst" ]] && continue
+        # Skip if already owned by a pacman package to avoid future file conflicts.
+        if [[ -e $dst ]] && pacman -Qo "$dst" >/dev/null 2>&1; then
+            continue
+        fi
+        install -d -m 0755 "$(dirname "$dst")"
+        install -m 0644 "$src" "$dst"
+    done
+    return 0
+}
+
+remove_helper_icons() {
+    local dst
+    for dst in "${HELPER_ICON_TARGETS[@]}"; do
+        [[ -e $dst ]] || continue
+        if ! pacman -Qo "$dst" >/dev/null 2>&1; then
+            rm -f -- "$dst"
+        fi
+    done
+}
 
 is_allowed_pkgname() {
     local candidate=${1:-}
@@ -33,16 +85,12 @@ find_installed_pkgname() {
 }
 
 write_launcher_override() {
-    local icon_path="const-harness"
-    for cand in \
-        "/usr/share/icons/hicolor/512x512/apps/const-harness.png" \
-        "/usr/share/icons/hicolor/256x256/apps/const-harness.png" \
-        "/opt/Const Harness/resources/branding/icon.png"; do
-        if [[ -f $cand ]]; then
-            icon_path=$cand
-            break
+    local icon_value="const-harness"
+    if ! install_hicolor_icons; then
+        if [[ -f "/opt/Const Harness/resources/branding/icon.png" ]]; then
+            icon_value="/opt/Const Harness/resources/branding/icon.png"
         fi
-    done
+    fi
     install -d -m 0755 /usr/local/share/applications
     cat > "$DESKTOP_OVERRIDE" <<EOF
 [Desktop Entry]
@@ -51,19 +99,20 @@ Name=Const Harness
 GenericName=AI Agent Workspace
 Comment=AI Agent Workspace and Desktop Automation
 Exec=/usr/bin/tsukuyomi-harness launch %U
-Icon=$icon_path
+Icon=$icon_value
 Terminal=false
 Categories=Development;Utility;
 StartupWMClass=const-harness
 StartupNotify=true
 EOF
     chmod 0644 "$DESKTOP_OVERRIDE"
-    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/local/share/applications /usr/share/applications >/dev/null 2>&1 || true
+    refresh_caches
 }
 
 remove_launcher_override() {
     rm -f -- "$DESKTOP_OVERRIDE"
-    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/local/share/applications /usr/share/applications >/dev/null 2>&1 || true
+    remove_helper_icons
+    refresh_caches
 }
 
 cmd=${1:-}
@@ -87,6 +136,7 @@ case "$cmd" in
             echo "Refusing non-Const-Harness package: ${pkgname:-<unknown>}" >&2
             exit 3
         fi
+        remove_helper_icons
         pacman -U --noconfirm "$pkg_path"
         write_launcher_override
         ;;
